@@ -1,0 +1,19 @@
+# Portainer stack. Build the image first (see instructions), then deploy this.
+services:
+  commute:
+    image: commute:latest
+    container_name: commute
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY}
+      # Optional defaults, used when a request omits ?origin= / ?destination=
+      # (an address, or "lat,lng"):
+      HOME_ADDRESS: ${HOME_ADDRESS:-}
+      WORK_ADDRESS: ${WORK_ADDRESS:-}
+      TZ: America/Toronto
+      # Optional tuning:
+      # MIN_TRANSFER_MIN: 4
+      # DOOR_CUSHION_MIN: 2
+      # ARRIVAL_BUFFER_MIN: 3   # 0 = just require arriving by the deadline
