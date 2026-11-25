@@ -1,0 +1,264 @@
+"use strict";
+
+// ---- Config (env vars, with defaults) -------------------------------------
+const ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes";
+const num = (key, fallback) => {
+  const v = parseFloat(process.env[key]);
+  return Number.isFinite(v) ? v : fallback;
+};
+const TZ = process.env.TZ || "America/Toronto";
+const MIN_TRANSFER_MIN = num("MIN_TRANSFER_MIN", 4); // minimum gap at every transfer
+const DOOR_CUSHION_MIN = num("DOOR_CUSHION_MIN", 2); // buffer before the first walk
+const ARRIVAL_BUFFER_MIN = num("ARRIVAL_BUFFER_MIN", 3); // arrive at least this early
+const MAX_FIX_ITERATIONS = num("MAX_FIX_ITERATIONS", 3); // re-queries per tight route
+
+const FIELD_MASK = [
+  "routes.legs.steps.travelMode",
+  "routes.legs.steps.staticDuration",
+  "routes.legs.steps.transitDetails", // stopDetails, transitLine, headsign
+  "routes.legs.steps.startLocation",
+].join(",");
+
+// "43.64,-79.41" -> lat/lng waypoint; anything else -> address waypoint
+function parseWaypoint(s) {
+  s = typeof s === "string" ? s.trim() : "";
+  if (!s) return null;
+  const m = s.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+  return m
+    ? { location: { latLng: { latitude: +m[1], longitude: +m[2] } } }
+    : { address: s };
+}
+
+function resolveConfig({ origin, destination } = {}) {
+  const apiKey = process.env.GOOGLE_API_KEY;
+  if (!apiKey) throw new Error("GOOGLE_API_KEY is not set");
+  // Request values win; HOME_ADDRESS / WORK_ADDRESS env vars are optional defaults.
+  const home = parseWaypoint(origin) || parseWaypoint(process.env.HOME_ADDRESS);
+  const work =
+    parseWaypoint(destination) || parseWaypoint(process.env.WORK_ADDRESS);
+  if (!home || !work) {
+    throw new Error(
+      "origin and destination are required (?origin=&destination=, or HOME_ADDRESS/WORK_ADDRESS env vars)",
+    );
+  }
+  return { apiKey, home, work };
+}
+
+// ---- Helpers --------------------------------------------------------------
+const toMs = (iso) => new Date(iso).getTime();
+const iso = (ms) => new Date(ms).toISOString();
+const stepMs = (step) => parseFloat(step?.staticDuration ?? "0") * 1000; // "300s" -> 300000
+const fmtTime = (ms) =>
+  new Date(ms).toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: TZ,
+  });
+
+// ---- API call -------------------------------------------------------------
+async function fetchTransitRoutes(origin, destination, arrivalTimeISO, apiKey) {
+  const res = await fetch(ROUTES_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Goog-Api-Key": apiKey,
+      "X-Goog-FieldMask": FIELD_MASK,
+    },
+    body: JSON.stringify({
+      origin,
+      destination,
+      travelMode: "TRANSIT",
+      arrivalTime: arrivalTimeISO,
+      computeAlternativeRoutes: true,
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok)
+    throw new Error(
+      `Routes API ${res.status}: ${data.error?.message ?? "unknown error"}`,
+    );
+  return data.routes ?? [];
+}
+
+// ---- Route analysis -------------------------------------------------------
+// Each navigation instruction is its own step, so a "walk" can be many steps.
+function getTightestTransfer(steps) {
+  let minGap = Infinity;
+  let stepIndex = -1;
+  let prevTransit = -1;
+  for (let i = 0; i < steps.length; i++) {
+    const td = steps[i].transitDetails;
+    if (!td) continue;
+    if (prevTransit >= 0) {
+      let walkMs = 0;
+      for (let j = prevTransit + 1; j < i; j++) walkMs += stepMs(steps[j]);
+      const arriveAtStop =
+        toMs(steps[prevTransit].transitDetails.stopDetails.arrivalTime) +
+        walkMs;
+      const gapMin =
+        (toMs(td.stopDetails.departureTime) - arriveAtStop) / 60000;
+      if (gapMin < minGap) {
+        minGap = gapMin;
+        stepIndex = i;
+      }
+    }
+    prevTransit = i;
+  }
+  return { minGap, stepIndex };
+}
+
+// Returns null for routes with no transit (e.g. walking-only).
+function summarizeRoute(steps) {
+  const firstIdx = steps.findIndex((s) => s.transitDetails);
+  if (firstIdx === -1) return null;
+  const lastIdx = steps.map((s) => !!s.transitDetails).lastIndexOf(true);
+
+  let initialWalkMs = 0;
+  for (let i = 0; i < firstIdx; i++) initialWalkMs += stepMs(steps[i]);
+  let finalWalkMs = 0;
+  for (let i = lastIdx + 1; i < steps.length; i++)
+    finalWalkMs += stepMs(steps[i]);
+
+  const firstDepartMs = toMs(
+    steps[firstIdx].transitDetails.stopDetails.departureTime,
+  );
+  const leaveHouseMs = firstDepartMs - initialWalkMs - DOOR_CUSHION_MIN * 60000;
+  const arriveWorkMs =
+    toMs(steps[lastIdx].transitDetails.stopDetails.arrivalTime) + finalWalkMs;
+
+  const legs = steps
+    .filter((s) => s.transitDetails)
+    .map((s) => {
+      const td = s.transitDetails;
+      const sd = td.stopDetails;
+      return {
+        line: td.transitLine?.nameShort || td.transitLine?.name || "?",
+        vehicle: td.transitLine?.vehicle?.type,
+        headsign: td.headsign,
+        from: sd.departureStop?.name,
+        departISO: sd.departureTime,
+        to: sd.arrivalStop?.name,
+        arriveISO: sd.arrivalTime,
+      };
+    });
+
+  return {
+    leaveHouseMs,
+    firstDepartMs,
+    arriveWorkMs,
+    legs,
+    lineNames: legs.map((l) => l.line).join(" → "),
+  };
+}
+
+// Fix the tightest transfer repeatedly (max MAX_FIX_ITERATIONS) until all are OK.
+async function enforceTransferBuffer(route, home, apiKey) {
+  let steps = route.legs?.[0]?.steps ?? [];
+  for (let attempt = 0; attempt <= MAX_FIX_ITERATIONS; attempt++) {
+    const { minGap, stepIndex } = getTightestTransfer(steps);
+    if (minGap >= MIN_TRANSFER_MIN) return { steps, ok: true };
+    if (attempt === MAX_FIX_ITERATIONS) break;
+
+    const { departureStop, departureTime } =
+      steps[stepIndex].transitDetails.stopDetails;
+    const safeArrivalISO = iso(toMs(departureTime) - MIN_TRANSFER_MIN * 60000);
+    const [alt] = await fetchTransitRoutes(
+      home,
+      { location: departureStop.location },
+      safeArrivalISO,
+      apiKey,
+    );
+    const altSteps = alt?.legs?.[0]?.steps;
+    if (!altSteps?.length) return { steps, ok: false };
+    steps = [...altSteps, ...steps.slice(stepIndex)];
+  }
+  return { steps, ok: false };
+}
+
+// ---- Main -----------------------------------------------------------------
+async function getBestCommuteOption(workArrivalISO, locations = {}) {
+  const { apiKey, home, work } = resolveConfig(locations);
+  const routes = await fetchTransitRoutes(home, work, workArrivalISO, apiKey);
+  const workArrivalMs = toMs(workArrivalISO);
+  const meetsBuffer = (s) =>
+    s.arriveWorkMs <= workArrivalMs - ARRIVAL_BUFFER_MIN * 60000;
+
+  const analyzed = routes
+    .map((route) => {
+      const steps = route.legs?.[0]?.steps ?? [];
+      const summary = summarizeRoute(steps);
+      return (
+        summary && {
+          route,
+          summary,
+          tight: getTightestTransfer(steps).minGap < MIN_TRANSFER_MIN,
+        }
+      );
+    })
+    .filter(Boolean);
+
+  // Repairing a tight route can only make it leave earlier, so skip repairs
+  // for routes that can't beat the best already-clean route.
+  const clean = analyzed.filter((a) => !a.tight).map((a) => a.summary);
+  const bestCleanLeave = Math.max(
+    -Infinity,
+    ...clean.filter(meetsBuffer).map((s) => s.leaveHouseMs),
+  );
+
+  const repaired = await Promise.all(
+    analyzed
+      .filter((a) => a.tight && a.summary.leaveHouseMs > bestCleanLeave)
+      .map(async (a) => {
+        try {
+          const { steps, ok } = await enforceTransferBuffer(
+            a.route,
+            home,
+            apiKey,
+          );
+          return ok ? summarizeRoute(steps) : null;
+        } catch (err) {
+          console.warn("Skipping route:", err.message);
+          return null;
+        }
+      }),
+  );
+
+  const candidates = [...clean, ...repaired.filter(Boolean)];
+  if (!candidates.length) return null;
+
+  const buffered = candidates.filter(meetsBuffer);
+  const pool = buffered.length ? buffered : candidates;
+  // Leave as late as possible; on a tie, prefer the route that arrives earlier.
+  pool.sort(
+    (a, b) =>
+      b.leaveHouseMs - a.leaveHouseMs || a.arriveWorkMs - b.arriveWorkMs,
+  );
+
+  const w = pool[0];
+  const legText = w.legs
+    .map((l) => `${l.line} from ${l.from} at ${fmtTime(toMs(l.departISO))}`)
+    .join(", then ");
+
+  return {
+    ok: true,
+    leaveAtISO: iso(w.leaveHouseMs),
+    firstBoardISO: iso(w.firstDepartMs),
+    arriveAtISO: iso(w.arriveWorkMs),
+    route: w.lineNames,
+    legs: w.legs,
+    summary: `Take ${legText}. Arrive ${fmtTime(w.arriveWorkMs)}.`,
+    arrivalBufferMet: buffered.length > 0,
+    alternatives: pool.slice(1, 4).map((r) => ({
+      route: r.lineNames,
+      leaveAtISO: iso(r.leaveHouseMs),
+      arriveAtISO: iso(r.arriveWorkMs),
+    })),
+  };
+}
+
+module.exports = {
+  getBestCommuteOption,
+  getTightestTransfer,
+  summarizeRoute,
+  parseWaypoint,
+};
