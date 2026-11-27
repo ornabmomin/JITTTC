@@ -14,6 +14,7 @@ function parseArrive(v) {
   let d;
   if (/^\d{9,11}$/.test(v)) d = new Date(Number(v) * 1000);
   else if (/^\d{12,14}$/.test(v)) d = new Date(Number(v));
+  else if (/^\d+$/.test(v)) return null; // Date("123") would be the year 123
   else d = new Date(v);
   return isNaN(d) ? null : d.toISOString();
 }
