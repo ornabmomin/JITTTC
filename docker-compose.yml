@@ -1,7 +1,8 @@
-# Portainer stack. Build the image first (see instructions), then deploy this.
+# Portainer stack. Uses the image CI publishes on every merge to main.
+# Pin to a version (e.g. :1.0) instead of :latest if you want controlled upgrades.
 services:
   commute:
-    image: commute:latest
+    image: ghcr.io/ornabmomin/jitttc:latest
     container_name: commute
     restart: unless-stopped
     ports:
@@ -17,3 +18,4 @@ services:
       # MIN_TRANSFER_MIN: 4
       # DOOR_CUSHION_MIN: 2
       # ARRIVAL_BUFFER_MIN: 3   # 0 = just require arriving by the deadline
+      # REQUEST_TIMEOUT_MS: 10000

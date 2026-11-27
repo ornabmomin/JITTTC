@@ -10,7 +10,8 @@ const TZ = process.env.TZ || "America/Toronto";
 const MIN_TRANSFER_MIN = num("MIN_TRANSFER_MIN", 4); // minimum gap at every transfer
 const DOOR_CUSHION_MIN = num("DOOR_CUSHION_MIN", 2); // buffer before the first walk
 const ARRIVAL_BUFFER_MIN = num("ARRIVAL_BUFFER_MIN", 3); // arrive at least this early
-const MAX_FIX_ITERATIONS = num("MAX_FIX_ITERATIONS", 3); // re-queries per tight route
+const MAX_FIX_ITERATIONS = Math.trunc(num("MAX_FIX_ITERATIONS", 3)); // re-queries per tight route
+const REQUEST_TIMEOUT_MS = num("REQUEST_TIMEOUT_MS", 10000); // per Google API call
 
 const FIELD_MASK = [
   "routes.legs.steps.travelMode",
@@ -59,6 +60,7 @@ const fmtTime = (ms) =>
 async function fetchTransitRoutes(origin, destination, arrivalTimeISO, apiKey) {
   const res = await fetch(ROUTES_URL, {
     method: "POST",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     headers: {
       "Content-Type": "application/json",
       "X-Goog-Api-Key": apiKey,
@@ -72,7 +74,8 @@ async function fetchTransitRoutes(origin, destination, arrivalTimeISO, apiKey) {
       computeAlternativeRoutes: true,
     }),
   });
-  const data = await res.json();
+  // Gateways can return HTML error pages, so don't assume the body is JSON.
+  const data = await res.json().catch(() => ({}));
   if (!res.ok)
     throw new Error(
       `Routes API ${res.status}: ${data.error?.message ?? "unknown error"}`,
