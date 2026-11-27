@@ -32,11 +32,15 @@ const send = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-// Computed per response (not cached) so cached results keep counting down.
+// Computed per response (not cached) so cached results keep counting down
+// and never offer an alternative that has already left.
 const withCountdown = (body, now) => {
   if (!body.ok) return body;
   const leaveInMin = Math.floor((Date.parse(body.leaveAtISO) - now) / 60000);
-  return { ...body, leaveInMin };
+  const alternatives = body.alternatives.filter(
+    (a) => Date.parse(a.leaveAtISO) >= now,
+  );
+  return { ...body, leaveInMin, alternatives };
 };
 
 export const createServer = () => {

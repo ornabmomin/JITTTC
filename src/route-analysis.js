@@ -1,9 +1,15 @@
 // Pure functions over Routes API step lists. No I/O.
-import { DOOR_CUSHION_MIN, MIN_TRANSFER_MIN } from "./config.js";
+import {
+  DOOR_CUSHION_MIN,
+  MIN_TRANSFER_MIN,
+  WALK_TIME_FACTOR,
+} from "./config.js";
 
 export const toMs = (iso) => new Date(iso).getTime();
 export const iso = (ms) => new Date(ms).toISOString();
-const stepMs = (step) => parseFloat(step?.staticDuration ?? "0") * 1000; // "300s" -> 300000
+// Only used on the walking steps around and between vehicles. "300s" -> 300000
+const walkMs = (step) =>
+  parseFloat(step?.staticDuration ?? "0") * 1000 * WALK_TIME_FACTOR;
 
 // Each navigation instruction is its own step, so a "walk" can be many steps.
 export const getTightestTransfer = (steps) => {
@@ -14,11 +20,10 @@ export const getTightestTransfer = (steps) => {
     const td = steps[i].transitDetails;
     if (!td) continue;
     if (prevTransit >= 0) {
-      let walkMs = 0;
-      for (let j = prevTransit + 1; j < i; j++) walkMs += stepMs(steps[j]);
+      let walk = 0;
+      for (let j = prevTransit + 1; j < i; j++) walk += walkMs(steps[j]);
       const arriveAtStop =
-        toMs(steps[prevTransit].transitDetails.stopDetails.arrivalTime) +
-        walkMs;
+        toMs(steps[prevTransit].transitDetails.stopDetails.arrivalTime) + walk;
       const gapMin =
         (toMs(td.stopDetails.departureTime) - arriveAtStop) / 60000;
       if (gapMin < minGap) {
@@ -38,10 +43,10 @@ export const summarizeRoute = (steps) => {
   const lastIdx = steps.map((s) => !!s.transitDetails).lastIndexOf(true);
 
   let initialWalkMs = 0;
-  for (let i = 0; i < firstIdx; i++) initialWalkMs += stepMs(steps[i]);
+  for (let i = 0; i < firstIdx; i++) initialWalkMs += walkMs(steps[i]);
   let finalWalkMs = 0;
   for (let i = lastIdx + 1; i < steps.length; i++)
-    finalWalkMs += stepMs(steps[i]);
+    finalWalkMs += walkMs(steps[i]);
 
   const firstDepartMs = toMs(
     steps[firstIdx].transitDetails.stopDetails.departureTime,
@@ -75,27 +80,35 @@ export const summarizeRoute = (steps) => {
   };
 };
 
-// Google's first alternative isn't necessarily the one that leaves latest, so
-// splice each onto the remaining route and keep the best: transfer-clean
-// first (a tight one would only get earlier once repaired), then latest leave.
-export const pickBestPrefix = (alts, tail) => {
+// Google's first alternative isn't necessarily the best, so splice each onto
+// the part of the route being kept and pick: transfer-clean first (a tight one
+// only gets worse once repaired), then the highest score.
+const pickBestSplice = (alts, splice, score) => {
   let best = null;
   for (const alt of alts) {
-    const prefix = alt?.legs?.[0]?.steps;
-    if (!prefix?.length) continue;
-    const steps = [...prefix, ...tail];
+    const part = alt?.legs?.[0]?.steps;
+    if (!part?.length) continue;
+    const steps = splice(part);
     const clean = getTightestTransfer(steps).minGap >= MIN_TRANSFER_MIN;
-    const leave = summarizeRoute(steps).leaveHouseMs; // tail has transit, never null
+    const value = score(summarizeRoute(steps)); // kept part has transit, never null
     if (
       !best ||
       clean > best.clean ||
-      (clean === best.clean && leave > best.leave)
+      (clean === best.clean && value > best.value)
     ) {
-      best = { steps, clean, leave };
+      best = { steps, clean, value };
     }
   }
   return best?.steps ?? null;
 };
+
+// New start before `tail`: the arrival is fixed, so the latest leave wins.
+export const pickBestPrefix = (alts, tail) =>
+  pickBestSplice(alts, (p) => [...p, ...tail], (s) => s.leaveHouseMs);
+
+// New finish after `head`: the leave is fixed, so the earliest arrival wins.
+export const pickBestSuffix = (alts, head) =>
+  pickBestSplice(alts, (t) => [...head, ...t], (s) => -s.arriveWorkMs);
 
 // Same line departing at the same time = same vehicle trip.
 const tripKey = (s) => s.legs.map((l) => `${l.line}@${l.departISO}`).join("|");

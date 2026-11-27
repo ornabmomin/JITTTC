@@ -12,8 +12,12 @@ import {
   getTightestTransfer,
   summarizeRoute,
   pickBestPrefix,
+  pickBestSuffix,
   dedupe,
 } from "./route-analysis.js";
+
+const MIN_MS = 60000;
+const TRANSFER_MS = MIN_TRANSFER_MIN * MIN_MS;
 
 const fmtTime = (ms) =>
   new Date(ms).toLocaleTimeString("en-US", {
@@ -22,28 +26,50 @@ const fmtTime = (ms) =>
     timeZone: TZ,
   });
 
-// Fix the tightest transfer repeatedly (max MAX_FIX_ITERATIONS) until all are OK.
-const enforceTransferBuffer = async (route, home, apiKey) => {
-  let steps = route.legs?.[0]?.steps ?? [];
-  for (let attempt = 0; attempt <= MAX_FIX_ITERATIONS; attempt++) {
-    const { minGap, stepIndex } = getTightestTransfer(steps);
-    if (minGap >= MIN_TRANSFER_MIN) return { steps, ok: true };
-    if (attempt === MAX_FIX_ITERATIONS) break;
+// A tight transfer at step i can be fixed from either side:
+// - backward: re-plan home -> the boarding stop to get there earlier. Keeps
+//   the arrival, moves the leave time earlier.
+// - forward: keep everything up to the previous vehicle and catch a later
+//   connection. Keeps the leave time, moves the arrival later. Google never
+//   offers this itinerary itself, since it leaves no later and arrives later
+//   than the tight one.
+const fixBackward = (query, home) => async (steps, i) => {
+  const { departureStop, departureTime } = steps[i].transitDetails.stopDetails;
+  const alts = await query(
+    home,
+    { location: departureStop.location },
+    { arrivalTime: iso(toMs(departureTime) - TRANSFER_MS) },
+  );
+  return pickBestPrefix(alts, steps.slice(i));
+};
 
-    const { departureStop, departureTime } =
-      steps[stepIndex].transitDetails.stopDetails;
-    const safeArrivalISO = iso(toMs(departureTime) - MIN_TRANSFER_MIN * 60000);
-    const alts = await fetchTransitRoutes(
-      home,
-      { location: departureStop.location },
-      safeArrivalISO,
-      apiKey,
-    );
-    const best = pickBestPrefix(alts, steps.slice(stepIndex));
-    if (!best) return { steps, ok: false };
-    steps = best;
+const fixForward = (query, work) => async (steps, i) => {
+  const prev = steps.findLastIndex((s, j) => j < i && s.transitDetails);
+  const { arrivalStop, arrivalTime } = steps[prev].transitDetails.stopDetails;
+  const alts = await query(
+    { location: arrivalStop.location },
+    work,
+    { departureTime: iso(toMs(arrivalTime) + TRANSFER_MS) },
+  );
+  return pickBestSuffix(alts, steps.slice(0, prev + 1));
+};
+
+// Applies `fix` to the tightest transfer until every transfer is clean.
+// Returns { summary } on success, { missed: true } if the repaired route
+// leaves before now, or null if it fails or can no longer win. Each fix only
+// moves the leave earlier or the arrival later, so a route that has fallen
+// out of contention never recovers and is dropped without more queries.
+const enforceTransferBuffer = async (steps, fix, { now, canWin }) => {
+  for (let attempt = 0; ; attempt++) {
+    const { minGap, stepIndex } = getTightestTransfer(steps);
+    if (minGap >= MIN_TRANSFER_MIN) return { summary: summarizeRoute(steps) };
+    if (attempt === MAX_FIX_ITERATIONS) return null;
+    steps = await fix(steps, stepIndex);
+    if (!steps) return null;
+    const summary = summarizeRoute(steps);
+    if (summary.leaveHouseMs < now) return { missed: true };
+    if (!canWin(summary)) return null;
   }
-  return { steps, ok: false };
 };
 
 // Returns { ok: true, ... } or { ok: false, error }. Throws on config/API errors.
@@ -53,65 +79,89 @@ export const getBestCommuteOption = async (
   now = Date.now(),
 ) => {
   const { apiKey, home, work } = resolveConfig(locations);
-  const routes = await fetchTransitRoutes(home, work, workArrivalISO, apiKey);
-  const workArrivalMs = toMs(workArrivalISO);
-  const meetsBuffer = (s) =>
-    s.arriveWorkMs <= workArrivalMs - ARRIVAL_BUFFER_MIN * 60000;
+  const deadlineMs = toMs(workArrivalISO);
+  const bufferedMs = deadlineMs - ARRIVAL_BUFFER_MIN * MIN_MS;
+  const meetsBuffer = (s) => s.arriveWorkMs <= bufferedMs;
   const notMissed = (s) => s.leaveHouseMs >= now;
 
-  const withTransit = routes
-    .map((route) => {
-      const steps = route.legs?.[0]?.steps ?? [];
-      const summary = summarizeRoute(steps);
-      return (
-        summary && {
-          route,
-          summary,
-          tight: getTightestTransfer(steps).minGap < MIN_TRANSFER_MIN,
-        }
-      );
-    })
-    .filter(Boolean);
-  // Repairs only move departure earlier, so a missed route stays missed.
-  const analyzed = withTransit.filter((a) => notMissed(a.summary));
+  // Different tight routes often share a transfer, and so the same repair
+  // query, so identical queries within one lookup are sent once.
+  const memo = new Map();
+  const query = (origin, destination, time) => {
+    const key = JSON.stringify([origin, destination, time]);
+    if (!memo.has(key))
+      memo.set(key, fetchTransitRoutes(origin, destination, time, apiKey));
+    return memo.get(key);
+  };
+  const fixes = [fixBackward(query, home), fixForward(query, work)];
 
-  const clean = analyzed.filter((a) => !a.tight).map((a) => a.summary);
-  const bestCleanLeave = Math.max(
-    -Infinity,
-    ...clean.filter(meetsBuffer).map((s) => s.leaveHouseMs),
-  );
-  // A repair keeps the arrival and moves departure earlier, so a tight route
-  // can only win if it already leaves later than the best clean route and,
-  // when some clean route meets the arrival buffer, meets it too.
-  const worthRepairing = (s) =>
-    s.leaveHouseMs > bestCleanLeave &&
-    (bestCleanLeave === -Infinity || meetsBuffer(s));
+  const evaluate = async (arrivalISO) => {
+    const routes = await query(home, work, { arrivalTime: arrivalISO });
+    const withTransit = routes
+      .map((route) => {
+        const steps = route.legs?.[0]?.steps ?? [];
+        const summary = summarizeRoute(steps);
+        return (
+          summary && {
+            steps,
+            summary,
+            tight: getTightestTransfer(steps).minGap < MIN_TRANSFER_MIN,
+          }
+        );
+      })
+      .filter(Boolean);
+    // Repairs never make a route leave later, so a missed route stays missed.
+    const live = withTransit.filter((a) => notMissed(a.summary));
 
-  const repaired = await Promise.all(
-    analyzed
-      .filter((a) => a.tight && worthRepairing(a.summary))
-      .map(async (a) => {
-        try {
-          const { steps, ok } = await enforceTransferBuffer(
-            a.route,
-            home,
-            apiKey,
-          );
-          return ok ? summarizeRoute(steps) : null;
-        } catch (err) {
-          console.warn("Skipping route:", err.message);
-          return null;
-        }
-      }),
-  );
+    const clean = live.filter((a) => !a.tight).map((a) => a.summary);
+    const bestCleanLeave = Math.max(
+      -Infinity,
+      ...clean.filter(meetsBuffer).map((s) => s.leaveHouseMs),
+    );
+    // A repaired route can only win if it still arrives by the deadline and,
+    // when some clean route meets the arrival buffer, meets it too and leaves
+    // later than the best of them.
+    const canWin = (s) =>
+      s.arriveWorkMs <= deadlineMs &&
+      (bestCleanLeave === -Infinity ||
+        (meetsBuffer(s) && s.leaveHouseMs > bestCleanLeave));
 
-  const repairedOk = repaired.filter(Boolean);
-  const repairedLive = repairedOk.filter(notMissed);
-  const candidates = dedupe([...clean, ...repairedLive]);
+    const outcomes = await Promise.all(
+      live
+        .filter((a) => a.tight && canWin(a.summary))
+        .flatMap((a) =>
+          fixes.map((fix) =>
+            enforceTransferBuffer(a.steps, fix, { now, canWin }).catch(
+              (err) => {
+                console.warn("Skipping route:", err.message);
+                return null;
+              },
+            ),
+          ),
+        ),
+    );
+
+    return {
+      candidates: dedupe([
+        ...clean,
+        ...outcomes.map((o) => o?.summary).filter(Boolean),
+      ]),
+      missed:
+        live.length < withTransit.length || outcomes.some((o) => o?.missed),
+    };
+  };
+
+  // Google returns the latest trip on each line arriving by the requested
+  // time, so ask for the buffered time: a line whose last trip lands inside
+  // the buffer then shows up as its previous trip rather than not at all.
+  // If nothing works, fall back to the hard deadline.
+  let { candidates, missed } = await evaluate(iso(bufferedMs));
+  if (!candidates.length && bufferedMs !== deadlineMs) {
+    const fallback = await evaluate(iso(deadlineMs));
+    candidates = fallback.candidates;
+    missed ||= fallback.missed;
+  }
   if (!candidates.length) {
-    const missed =
-      analyzed.length < withTransit.length ||
-      repairedLive.length < repairedOk.length;
     return {
       ok: false,
       error: missed

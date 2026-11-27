@@ -10,8 +10,10 @@ export const TZ = process.env.TZ || "America/Toronto";
 export const MIN_TRANSFER_MIN = num("MIN_TRANSFER_MIN", 4); // minimum gap at every transfer
 export const DOOR_CUSHION_MIN = num("DOOR_CUSHION_MIN", 2); // buffer before the first walk
 export const ARRIVAL_BUFFER_MIN = num("ARRIVAL_BUFFER_MIN", 3); // arrive at least this early
-export const MAX_FIX_ITERATIONS = Math.trunc(num("MAX_FIX_ITERATIONS", 3)); // re-queries per tight route
+export const MAX_FIX_ITERATIONS = Math.trunc(num("MAX_FIX_ITERATIONS", 3)); // re-queries per tight route, per repair direction
 export const REQUEST_TIMEOUT_MS = num("REQUEST_TIMEOUT_MS", 10000); // per Google API call
+// Scales Google's walking times to your pace: 1.2 = you take 20% longer.
+export const WALK_TIME_FACTOR = num("WALK_TIME_FACTOR", 1);
 
 // "43.64,-79.41" -> lat/lng waypoint; anything else -> address waypoint
 export const parseWaypoint = (input) => {

@@ -4,6 +4,7 @@ import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
+import { spawnSync } from "node:child_process";
 
 // Must be set before the app modules load: src/config.js reads tuning values
 // at import time, so those modules are imported dynamically further down.
@@ -31,6 +32,7 @@ const at = (hms) => `${D}${hms}Z`;
 const ms = (hms) => Date.parse(at(hms));
 const isoAt = (hms) => new Date(ms(hms)).toISOString();
 const DEADLINE = at("09:00:00");
+const BUFFERED = isoAt("08:57:00"); // DEADLINE − ARRIVAL_BUFFER_MIN
 
 // Stops get stable, unique coordinates so the mock can tell repair queries apart.
 const stops = new Map();
@@ -111,16 +113,24 @@ const ALT_D = route(W(60), T("08:15:00", "08:35:00", "D", "Home Stop", "X2"), W(
 // ---- Google mock ------------------------------------------------------------
 const google = { calls: [], handler: () => [] };
 const httpError = (status, json) => ({ httpStatus: status, json });
-// main: routes for home->work. repairs: { stopName: routes } for repair queries.
+// main: routes for home->work.
+// repairs: { stopName: routes } for backward repairs (home -> boarding stop).
+// forwards: { stopName: routes } for forward repairs (alighting stop -> work).
 const scenario =
-  (main, repairs = {}) =>
+  (main, repairs = {}, forwards = {}) =>
   (body) =>
-    body.destination.location ? repairs[stopAt(body.destination)] ?? [] : main;
+    stopAt(body.origin)
+      ? forwards[stopAt(body.origin)] ?? []
+      : stopAt(body.destination)
+        ? repairs[stopAt(body.destination)] ?? []
+        : main;
 const mockGoogle = (handler) => {
   google.calls = [];
   google.handler = typeof handler === "function" ? handler : scenario(handler);
 };
-const repairCalls = () => google.calls.filter((c) => c.body.destination.location);
+const repairCalls = () => google.calls.filter((c) => stopAt(c.body.destination));
+const forwardCalls = () => google.calls.filter((c) => stopAt(c.body.origin));
+const mainCalls = () => google.calls.filter((c) => !stopAt(c.body.origin) && !stopAt(c.body.destination));
 
 globalThis.fetch = async (url, opts) => {
   const body = JSON.parse(opts.body);
@@ -140,7 +150,7 @@ globalThis.fetch = async (url, opts) => {
 };
 
 const { parseWaypoint } = await import("./src/config.js");
-const { getTightestTransfer, summarizeRoute, pickBestPrefix } = await import("./src/route-analysis.js");
+const { getTightestTransfer, summarizeRoute, pickBestPrefix, pickBestSuffix } = await import("./src/route-analysis.js");
 const { getBestCommuteOption } = await import("./src/commute.js");
 const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = await import("./src/server.js");
 
@@ -268,9 +278,52 @@ describe("pickBestPrefix", () => {
   });
 });
 
+describe("pickBestSuffix", () => {
+  const head = stepsOf(R).slice(0, 2); // walk + bus A, landing at X 08:40
+
+  it("prefers a clean splice, then the earliest arrival", () => {
+    const tightEarly = route(W(60), T("08:41:30", "08:48:00", "B1", "X2", "Office Stop")); // 0.5-min gap
+    const cleanLate = route(W(60), T("08:52:00", "08:58:00", "B3", "X2", "Office Stop"));
+    const cleanEarly = route(W(60), T("08:47:00", "08:54:00", "B2", "X2", "Office Stop"));
+    const steps = pickBestSuffix([tightEarly, cleanLate, cleanEarly], head);
+    assert.equal(summarizeRoute(steps).lineNames, "A → B2");
+    assert.equal(summarizeRoute(steps).leaveHouseMs, ms("08:16:00")); // unchanged
+  });
+
+  it("accepts walking the rest of the way", () => {
+    const steps = pickBestSuffix([route(W(600))], head);
+    assert.equal(summarizeRoute(steps).lineNames, "A");
+    assert.equal(summarizeRoute(steps).arriveWorkMs, ms("08:50:00"));
+  });
+
+  it("returns null when there is nothing usable", () => {
+    assert.equal(pickBestSuffix([{}, route()], head), null);
+  });
+});
+
+describe("WALK_TIME_FACTOR", () => {
+  it("scales every walk: to the first stop, between vehicles, and to the door", () => {
+    // Fresh process: config is read at import.
+    const script = `
+      const { summarizeRoute, getTightestTransfer } = await import("./src/route-analysis.js");
+      const steps = ${JSON.stringify(stepsOf(R))};
+      console.log(JSON.stringify({ ...summarizeRoute(steps), gap: getTightestTransfer(steps).minGap }));
+    `;
+    const out = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, WALK_TIME_FACTOR: "1.5" },
+      encoding: "utf8",
+    });
+    assert.equal(out.status, 0, out.stderr);
+    const r = JSON.parse(out.stdout);
+    assert.equal(r.leaveHouseMs, ms("08:15:00")); // 08:20 − 3 min walk − 2 min cushion
+    assert.equal(r.arriveWorkMs, ms("08:54:30")); // 08:50 + 4.5 min walk
+    assert.equal(r.gap, 0.5); // 08:42 − (08:40 + 1.5 min walk)
+  });
+});
+
 // =============================================================================
 describe("getBestCommuteOption: requests", () => {
-  it("sends a well-formed Routes API request", async () => {
+  it("sends a well-formed Routes API request, asking to arrive by the buffered time", async () => {
     await best([Z], { locations: { origin: "43.65,-79.38", destination: "1 Main St" } });
     const [call] = google.calls;
     assert.equal(call.url, "https://routes.googleapis.com/directions/v2:computeRoutes");
@@ -282,9 +335,23 @@ describe("getBestCommuteOption: requests", () => {
       origin: { location: { latLng: { latitude: 43.65, longitude: -79.38 } } },
       destination: { address: "1 Main St" },
       travelMode: "TRANSIT",
-      arrivalTime: DEADLINE,
+      arrivalTime: BUFFERED,
       computeAlternativeRoutes: true,
     });
+  });
+
+  it("falls back to the hard deadline when nothing arrives by the buffered time", async () => {
+    // Google only knows a trip landing at 08:58, inside the buffer.
+    const late = route(W(60), T("08:40:00", "08:56:00", "Late", "Home Stop", "Office Stop"), W(120));
+    const r = await best((body) => (body.arrivalTime === BUFFERED ? [] : [late]));
+    assert.equal(r.route, "Late");
+    assert.equal(r.arrivalBufferMet, false);
+    assert.deepEqual(google.calls.map((c) => c.body.arrivalTime), [BUFFERED, isoAt("09:00:00")]);
+  });
+
+  it("doesn't fall back when the buffered query finds a route", async () => {
+    await best([Z]);
+    assert.equal(google.calls.length, 1);
   });
 
   it("defaults origin/destination to HOME_ADDRESS / WORK_ADDRESS", async () => {
@@ -309,6 +376,23 @@ describe("getBestCommuteOption: requests", () => {
       message: "Routes API 403: API key not valid",
     });
     await assert.rejects(best(() => httpError(502)), { message: "Routes API 502: unknown error" });
+  });
+
+  it("retries transient failures (5xx, 429, network) once", async () => {
+    for (const fail of [() => httpError(503), () => httpError(429), () => { throw new TypeError("fetch failed"); }]) {
+      let n = 0;
+      const r = await best(() => (n++ === 0 ? fail() : [Z]));
+      assert.equal(r.route, "Z");
+      assert.equal(google.calls.length, 2);
+    }
+  });
+
+  it("doesn't retry client errors or timeouts", async () => {
+    await assert.rejects(best(() => httpError(400, { error: { message: "bad" } })), /400/);
+    assert.equal(google.calls.length, 1);
+    const timeout = () => { throw new DOMException("timed out", "TimeoutError"); };
+    await assert.rejects(best(timeout), { name: "TimeoutError" });
+    assert.equal(google.calls.length, 1);
   });
 });
 
@@ -404,10 +488,35 @@ describe("getBestCommuteOption: repairing tight transfers", () => {
   });
 
   it("gives up after MAX_FIX_ITERATIONS and drops the route", async () => {
+    // Every repair arrives in time but brings its own tight transfer further back.
+    const repairs = {};
+    let target = "X2";
+    let by = ms("08:38:00"); // B's departure − MIN_TRANSFER_MIN
+    for (let k = 1; k <= 5; k++) {
+      const t = (min) => new Date(by - min * 60000).toISOString().slice(11, 19);
+      repairs[target] = [route(W(60), T(t(15), t(3), `H${k}`, "Home Stop", `P${k}`), W(30), T(t(2), t(1), `J${k}`, `P${k}b`, target), W(30))];
+      target = `P${k}b`;
+      by -= 6 * 60000; // J departs at by − 2 min, so the next repair must arrive by − 6 min
+    }
+    const r = await best(scenario([R], repairs));
+    assert.deepEqual(r, { ok: false, error: "no viable route found" });
+    assert.equal(new Set(repairCalls().map((c) => stopAt(c.body.destination))).size, 3);
+  });
+
+  it("asks Google the same repair question only once per lookup", async () => {
     const stillTight = route(W(60), T("08:20:00", "08:40:30", "M", "Home Stop", "X2")); // 1.5-min gap
     const r = await best(scenario([R], { X2: [stillTight] }));
     assert.deepEqual(r, { ok: false, error: "no viable route found" });
-    assert.equal(repairCalls().length, 3);
+    assert.equal(repairCalls().length, 1);
+  });
+
+  it("stops repairing once the route can no longer beat the best clean one", async () => {
+    const clean = route(W(60), T("08:11:00", "08:50:00", "Clean", "Home Stop", "Office Stop"), W(60)); // leaves 08:08
+    // First repair leaves 08:07 (already behind 08:08) and is itself tight.
+    const viaQ = route(W(60), T("08:10:00", "08:30:00", "G", "Home Stop", "Q"), W(30), T("08:31:00", "08:36:00", "H", "Q2", "X2"), W(30));
+    const r = await best(scenario([clean, R], { X2: [viaQ], Q2: [ALT_D] }));
+    assert.equal(r.route, "Clean");
+    assert.equal(repairCalls().length, 1, "no second repair for a route that can't win");
   });
 
   it("drops the route when the repair query finds nothing", async () => {
@@ -418,7 +527,7 @@ describe("getBestCommuteOption: repairing tight transfers", () => {
   it("skips a route whose repair query fails, keeping the others", async (t) => {
     const warn = t.mock.method(console, "warn", () => {});
     const r = await best((body) => {
-      if (body.destination.location) throw new Error("socket hang up");
+      if (body.origin.location || body.destination.location) throw new Error("socket hang up");
       return [Z, R];
     });
     assert.equal(r.route, "Z");
@@ -444,11 +553,50 @@ describe("getBestCommuteOption: repairing tight transfers", () => {
     assert.equal(repairCalls().length, 1);
   });
 
-  it("dedupes tight routes that repair into the same trip", async () => {
+  it("dedupes tight routes that repair into the same trip, with one shared query", async () => {
     const r = await best(scenario([Z, R, R2], { X2: [ALT_D] }));
     assert.equal(r.route, "D → B");
     assert.deepEqual(r.alternatives.map((a) => a.route), ["Z"]);
-    assert.equal(repairCalls().length, 2);
+    assert.equal(repairCalls().length, 1);
+  });
+});
+
+describe("getBestCommuteOption: catching a later connection", () => {
+  // From X (where bus A lands at 08:40), a B that leaves 4+ min later.
+  const LATER_B = route(W(60), T("08:46:00", "08:53:00", "B", "X2", "Office Stop"), W(180)); // arrive 08:56
+
+  it("keeps the leave time and takes a later connection when it still arrives in time", async () => {
+    const r = await best(scenario([Z, R], { X2: [ALT_D] }, { X: [LATER_B] }));
+    assert.equal(r.route, "A → B");
+    assert.equal(r.leaveAtISO, isoAt("08:16:00")); // R's own leave time, not D's 08:12
+    assert.equal(r.arriveAtISO, isoAt("08:56:00"));
+    assert.equal(r.arrivalBufferMet, true);
+    assert.deepEqual(r.alternatives.map((a) => a.route), ["D → B", "Z"]);
+
+    const [fwd, ...rest] = forwardCalls();
+    assert.equal(rest.length, 0);
+    assert.deepEqual(fwd.body.origin, { location: stop("X").location });
+    assert.deepEqual(fwd.body.destination, { address: "work" });
+    assert.equal(fwd.body.departureTime, isoAt("08:44:00")); // A's arrival + MIN_TRANSFER_MIN
+    assert.equal(fwd.body.arrivalTime, undefined);
+  });
+
+  it("can finish on foot", async () => {
+    const r = await best(scenario([R], {}, { X: [route(W(900))] })); // 08:40 + 15 min
+    assert.equal(r.route, "A");
+    assert.equal(r.arriveAtISO, isoAt("08:55:00"));
+  });
+
+  it("loses to re-planning the start when the later connection misses the buffer", async () => {
+    const tooLate = route(W(60), T("08:50:00", "08:56:00", "B", "X2", "Office Stop"), W(120)); // arrive 08:58
+    const r = await best(scenario([Z, R], { X2: [ALT_D] }, { X: [tooLate] }));
+    assert.equal(r.route, "D → B");
+  });
+
+  it("is dropped when it would arrive after the deadline", async () => {
+    const afterDeadline = route(W(60), T("08:55:00", "09:05:00", "B", "X2", "Office Stop"));
+    const r = await best(scenario([R], {}, { X: [afterDeadline] }));
+    assert.deepEqual(r, { ok: false, error: "no viable route found" });
   });
 });
 
@@ -555,7 +703,7 @@ describe("HTTP server", () => {
       assert.equal(r.ok, true, `arrive=${arrive}`);
     }
     assert.equal(google.calls.length, 1, "all formats should share one cache entry");
-    assert.equal(google.calls[0].body.arrivalTime, isoAt("09:00:00"));
+    assert.equal(google.calls[0].body.arrivalTime, BUFFERED);
   });
 
   it("adds a live leaveInMin countdown, even to cached responses", async () => {
@@ -582,7 +730,7 @@ describe("HTTP server", () => {
     assert.equal((await commute()).route, "N");
     advance(61000); // 08:12:01: N has left, though the TTL hasn't expired
     const r = await commute();
-    assert.equal(google.calls.length, 2);
+    assert.equal(mainCalls().filter((c) => c.body.arrivalTime === BUFFERED).length, 2);
     assert.match(r.error, /too late/); // the mock still only offers Z and N
   });
 
@@ -621,21 +769,32 @@ describe("HTTP server", () => {
     const failed = await commute();
     assert.equal(failed.ok, false);
     assert.match(failed.error, /Routes API 502/);
+    const calls = google.calls.length;
 
     advance(ERROR_CACHE_TTL_MS - 1);
     assert.equal((await commute()).ok, false);
-    assert.equal(google.calls.length, 1, "failure should be served from cache");
+    assert.equal(google.calls.length, calls, "failure should be served from cache");
 
     google.handler = scenario([Z, N]); // Google recovers
     advance(1);
     assert.equal((await commute()).ok, true);
-    assert.equal(google.calls.length, 2);
+    assert.equal(google.calls.length, calls + 1);
   });
 
   it("caches 'no viable route' answers briefly too", async () => {
     mockGoogle([]);
     assert.equal((await commute()).error, "no viable route found");
+    const calls = google.calls.length;
     await commute();
+    assert.equal(google.calls.length, calls);
+  });
+
+  it("drops alternatives that have left from cached responses", async () => {
+    // Best N leaves 08:12, alternative Z leaves 07:57.
+    clock = ms("07:56:00");
+    assert.deepEqual((await commute()).alternatives.map((a) => a.route), ["Z"]);
+    advance(2 * 60000); // 07:58, still cached
+    assert.deepEqual((await commute()).alternatives, []);
     assert.equal(google.calls.length, 1);
   });
 });
