@@ -18,4 +18,5 @@ services:
       # MIN_TRANSFER_MIN: 4
       # DOOR_CUSHION_MIN: 2
       # ARRIVAL_BUFFER_MIN: 3   # 0 = just require arriving by the deadline
+      # WALK_TIME_FACTOR: 1     # 1.2 = you walk 20% slower than Google assumes
       # REQUEST_TIMEOUT_MS: 10000
