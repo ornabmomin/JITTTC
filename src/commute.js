@@ -13,6 +13,7 @@ import {
   summarizeRoute,
   pickBestPrefix,
   pickBestSuffix,
+  retimeRoute,
   dedupe,
 } from "./route-analysis.js";
 
@@ -72,8 +73,11 @@ const enforceTransferBuffer = async (steps, fix, { now, canWin }) => {
   }
 };
 
-// Returns { ok: true, ... } or { ok: false, error }. Throws on config/API errors.
-export const getBestCommuteOption = async (
+// The Google half: finds every route worth considering. Slow and billed, so
+// the server caches the result and re-runs chooseCommute on it per request.
+// -> { ok: true, deadlineMs, bufferedMs, candidates, latestLeaveMs }
+//  | { ok: false, error }. Throws on config/API errors.
+export const planCommute = async (
   workArrivalISO,
   locations = {},
   now = Date.now(),
@@ -169,6 +173,46 @@ export const getBestCommuteOption = async (
         : "no viable route found",
     };
   }
+  return {
+    ok: true,
+    deadlineMs,
+    bufferedMs,
+    candidates,
+    latestLeaveMs: Math.max(...candidates.map((s) => s.leaveHouseMs)),
+  };
+};
+
+// The cheap half: re-times the planned routes with live predictions (when
+// `live` is given) and picks the one that lets you leave latest as of `now`.
+// -> { ok: true, ... } | { ok: false, error }
+export const chooseCommute = (plan, { now = Date.now(), live = null } = {}) => {
+  if (!plan.ok) return plan;
+  const meetsBuffer = (s) => s.arriveWorkMs <= plan.bufferedMs;
+
+  let routes = plan.candidates;
+  if (live) {
+    // Keep each route at least as punctual as planned: one that met the
+    // buffer must still meet it.
+    routes = routes
+      .map((s) =>
+        retimeRoute(
+          s,
+          (ride) => live.options(ride, now),
+          Math.max(s.arriveWorkMs, plan.bufferedMs),
+        ),
+      )
+      .filter(Boolean);
+    if (!routes.length) {
+      return {
+        ok: false,
+        error: "no viable route found: live data shows every connection missed",
+      };
+    }
+  }
+  const candidates = dedupe(routes).filter((s) => s.leaveHouseMs >= now);
+  if (!candidates.length) {
+    return { ok: false, error: "too late: every viable route leaves before now" };
+  }
 
   const buffered = candidates.filter(meetsBuffer);
   const pool = buffered.length ? buffered : candidates;
@@ -179,7 +223,8 @@ export const getBestCommuteOption = async (
   );
 
   const w = pool[0];
-  const legText = w.legs
+  const legs = w.legs.map((l) => ({ live: false, ...l }));
+  const legText = legs
     .map((l) => `${l.line} from ${l.from} at ${fmtTime(toMs(l.departISO))}`)
     .join(", then ");
 
@@ -189,7 +234,8 @@ export const getBestCommuteOption = async (
     firstBoardISO: iso(w.firstDepartMs),
     arriveAtISO: iso(w.arriveWorkMs),
     route: w.lineNames,
-    legs: w.legs,
+    legs,
+    live: legs.some((l) => l.live),
     summary: `Take ${legText}. Arrive ${fmtTime(w.arriveWorkMs)}.`,
     arrivalBufferMet: buffered.length > 0,
     alternatives: pool.slice(1, 4).map((r) => ({
@@ -199,3 +245,10 @@ export const getBestCommuteOption = async (
     })),
   };
 };
+
+// Plan and choose in one go, on the schedule alone.
+export const getBestCommuteOption = async (
+  workArrivalISO,
+  locations = {},
+  now = Date.now(),
+) => chooseCommute(await planCommute(workArrivalISO, locations, now), { now });

@@ -1,7 +1,12 @@
 import { createServer } from "./server.js";
+import { createLiveSource } from "./live.js";
+import { TTC_LIVE } from "./config.js";
+
+const live = TTC_LIVE ? createLiveSource() : null;
+live?.warm();
 
 const port = process.env.PORT || 3000;
-const server = createServer().listen(port, () =>
+const server = createServer({ live }).listen(port, () =>
   console.log(`commute service listening on :${port}`),
 );
 

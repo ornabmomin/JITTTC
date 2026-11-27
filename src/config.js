@@ -15,6 +15,16 @@ export const REQUEST_TIMEOUT_MS = num("REQUEST_TIMEOUT_MS", 10000); // per Googl
 // Scales Google's walking times to your pace: 1.2 = you take 20% longer.
 export const WALK_TIME_FACTOR = num("WALK_TIME_FACTOR", 1);
 
+// TTC real-time predictions (bus and streetcar; the subway isn't in the feed).
+export const TTC_LIVE = process.env.TTC_LIVE !== "0"; // TTC_LIVE=0 turns it off
+// Rides departing further out than this keep their scheduled times.
+export const LIVE_HORIZON_MIN = num("LIVE_HORIZON_MIN", 30);
+export const TTC_TRIP_UPDATES_URL =
+  process.env.TTC_TRIP_UPDATES_URL || "https://bustime.ttc.ca/gtfsrt/trips";
+// Static GTFS zip. Unset: found through Toronto Open Data's catalogue, which
+// survives the TTC republishing it under a new URL.
+export const TTC_GTFS_URL = process.env.TTC_GTFS_URL || "";
+
 // "43.64,-79.41" -> lat/lng waypoint; anything else -> address waypoint
 export const parseWaypoint = (input) => {
   const s = typeof input === "string" ? input.trim() : "";

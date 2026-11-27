@@ -1,5 +1,5 @@
 import http from "node:http";
-import { getBestCommuteOption } from "./commute.js";
+import { planCommute, chooseCommute } from "./commute.js";
 
 export const CACHE_TTL_MS = 3 * 60 * 1000;
 // Failures are cached briefly so Home Assistant polling through a Google
@@ -20,7 +20,7 @@ const parseArrive = (v) => {
 
 const lookup = async (arrive, origin, destination) => {
   try {
-    return await getBestCommuteOption(arrive, { origin, destination });
+    return await planCommute(arrive, { origin, destination });
   } catch (err) {
     console.error(err);
     return { ok: false, error: err.message };
@@ -32,25 +32,36 @@ const send = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-// Computed per response (not cached) so cached results keep counting down
-// and never offer an alternative that has already left.
+// Live data is an enhancement: if it breaks, answer from the schedule.
+const choose = async (plan, live, now) => {
+  if (live && plan.ok) {
+    try {
+      return chooseCommute(plan, { now, live: await live.snapshot(now) });
+    } catch (err) {
+      console.warn("Live re-timing failed, using the schedule:", err);
+    }
+  }
+  return chooseCommute(plan, { now });
+};
+
 const withCountdown = (body, now) => {
   if (!body.ok) return body;
   const leaveInMin = Math.floor((Date.parse(body.leaveAtISO) - now) / 60000);
-  const alternatives = body.alternatives.filter(
-    (a) => Date.parse(a.leaveAtISO) >= now,
-  );
-  return { ...body, leaveInMin, alternatives };
+  return { ...body, leaveInMin };
 };
 
-export const createServer = () => {
-  const cache = new Map(); // arrive|origin|destination -> { expires, body }
-  const inFlight = new Map(); // same key -> pending Promise<body>, so concurrent pings share one lookup
+// The Google plan is cached; choosing from it (with fresh live data) happens
+// on every response, so answers keep counting down, drop routes that have
+// left, and track the buses in real time.
+// live: a createLiveSource() instance, or null to use the schedule only.
+export const createServer = ({ live = null } = {}) => {
+  const cache = new Map(); // arrive|origin|destination -> { expires, plan }
+  const inFlight = new Map(); // same key -> pending Promise<plan>, so concurrent pings share one lookup
 
-  // A cached route whose leave time has passed is useless even if the TTL
-  // hasn't run out, so it counts as stale.
-  const isFresh = ({ expires, body }, now) =>
-    expires > now && !(body.ok && Date.parse(body.leaveAtISO) < now);
+  // Once every planned route's leave time has passed the plan is useless,
+  // even if the TTL hasn't run out.
+  const isFresh = ({ expires, plan }, now) =>
+    expires > now && !(plan.ok && plan.latestLeaveMs < now);
 
   const handle = async (req, res) => {
     const url = new URL(req.url, "http://localhost");
@@ -73,22 +84,22 @@ export const createServer = () => {
 
     const now = Date.now();
     for (const [k, entry] of cache) if (!isFresh(entry, now)) cache.delete(k);
-    const hit = cache.get(key);
-    if (hit && url.searchParams.get("refresh") !== "1") {
-      return send(res, 200, withCountdown(hit.body, now));
+    let plan = cache.get(key)?.plan;
+    if (!plan || url.searchParams.get("refresh") === "1") {
+      let pending = inFlight.get(key);
+      if (!pending) {
+        pending = lookup(arrive, origin, destination).then((p) => {
+          const ttl = p.ok ? CACHE_TTL_MS : ERROR_CACHE_TTL_MS;
+          cache.set(key, { expires: Date.now() + ttl, plan: p });
+          return p;
+        });
+        pending.finally(() => inFlight.delete(key));
+        inFlight.set(key, pending);
+      }
+      plan = await pending;
     }
-
-    let pending = inFlight.get(key);
-    if (!pending) {
-      pending = lookup(arrive, origin, destination).then((body) => {
-        const ttl = body.ok ? CACHE_TTL_MS : ERROR_CACHE_TTL_MS;
-        cache.set(key, { expires: Date.now() + ttl, body });
-        return body;
-      });
-      pending.finally(() => inFlight.delete(key));
-      inFlight.set(key, pending);
-    }
-    send(res, 200, withCountdown(await pending, Date.now()));
+    const at = Date.now();
+    send(res, 200, withCountdown(await choose(plan, live, at), at));
   };
 
   return http.createServer((req, res) => {
