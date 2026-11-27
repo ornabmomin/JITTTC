@@ -1,0 +1,39 @@
+// Tuning values are read once, at import. Credentials and default locations
+// are read per request (resolveConfig), so they can change without a restart.
+
+const num = (key, fallback) => {
+  const v = parseFloat(process.env[key]);
+  return Number.isFinite(v) ? v : fallback;
+};
+
+export const TZ = process.env.TZ || "America/Toronto";
+export const MIN_TRANSFER_MIN = num("MIN_TRANSFER_MIN", 4); // minimum gap at every transfer
+export const DOOR_CUSHION_MIN = num("DOOR_CUSHION_MIN", 2); // buffer before the first walk
+export const ARRIVAL_BUFFER_MIN = num("ARRIVAL_BUFFER_MIN", 3); // arrive at least this early
+export const MAX_FIX_ITERATIONS = Math.trunc(num("MAX_FIX_ITERATIONS", 3)); // re-queries per tight route
+export const REQUEST_TIMEOUT_MS = num("REQUEST_TIMEOUT_MS", 10000); // per Google API call
+
+// "43.64,-79.41" -> lat/lng waypoint; anything else -> address waypoint
+export const parseWaypoint = (input) => {
+  const s = typeof input === "string" ? input.trim() : "";
+  if (!s) return null;
+  const m = s.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+  return m
+    ? { location: { latLng: { latitude: +m[1], longitude: +m[2] } } }
+    : { address: s };
+};
+
+export const resolveConfig = ({ origin, destination } = {}) => {
+  const apiKey = process.env.GOOGLE_API_KEY;
+  if (!apiKey) throw new Error("GOOGLE_API_KEY is not set");
+  // Request values win; HOME_ADDRESS / WORK_ADDRESS env vars are optional defaults.
+  const home = parseWaypoint(origin) || parseWaypoint(process.env.HOME_ADDRESS);
+  const work =
+    parseWaypoint(destination) || parseWaypoint(process.env.WORK_ADDRESS);
+  if (!home || !work) {
+    throw new Error(
+      "origin and destination are required (?origin=&destination=, or HOME_ADDRESS/WORK_ADDRESS env vars)",
+    );
+  }
+  return { apiKey, home, work };
+};

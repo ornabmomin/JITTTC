@@ -1,6 +1,12 @@
 // Run: node test.js   (or `node --test`). No network or API key needed;
 // Google's Routes API is mocked and the clock is controlled.
-"use strict";
+import { describe, it, beforeEach, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { once } from "node:events";
+
+// Must be set before the app modules load: src/config.js reads tuning values
+// at import time, so those modules are imported dynamically further down.
 Object.assign(process.env, {
   GOOGLE_API_KEY: "test",
   HOME_ADDRESS: "home",
@@ -11,10 +17,6 @@ Object.assign(process.env, {
   ARRIVAL_BUFFER_MIN: "3",
   MAX_FIX_ITERATIONS: "3",
 });
-const { describe, it, beforeEach, afterEach } = require("node:test");
-const assert = require("node:assert/strict");
-const http = require("node:http");
-const { once } = require("node:events");
 
 // ---- Clock ------------------------------------------------------------------
 // Fixtures are all on one fixed day, so "now" must be pinned to make
@@ -120,7 +122,7 @@ const mockGoogle = (handler) => {
 };
 const repairCalls = () => google.calls.filter((c) => c.body.destination.location);
 
-global.fetch = async (url, opts) => {
+globalThis.fetch = async (url, opts) => {
   const body = JSON.parse(opts.body);
   google.calls.push({ url, headers: opts.headers, body, signal: opts.signal });
   const out = await google.handler(body);
@@ -137,14 +139,10 @@ global.fetch = async (url, opts) => {
   return { ok: true, status: 200, json: async () => ({ routes: out }) };
 };
 
-const {
-  getBestCommuteOption,
-  getTightestTransfer,
-  summarizeRoute,
-  parseWaypoint,
-  pickBestPrefix,
-} = require("./commute");
-const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = require("./server");
+const { parseWaypoint } = await import("./src/config.js");
+const { getTightestTransfer, summarizeRoute, pickBestPrefix } = await import("./src/route-analysis.js");
+const { getBestCommuteOption } = await import("./src/commute.js");
+const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = await import("./src/server.js");
 
 const best = (main, { now = ms("07:30:00"), arrive = DEADLINE, locations } = {}) => {
   if (main !== undefined) mockGoogle(main);
