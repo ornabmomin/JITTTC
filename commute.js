@@ -17,7 +17,6 @@ const FIELD_MASK = [
   "routes.legs.steps.travelMode",
   "routes.legs.steps.staticDuration",
   "routes.legs.steps.transitDetails", // stopDetails, transitLine, headsign
-  "routes.legs.steps.startLocation",
 ].join(",");
 
 // "43.64,-79.41" -> lat/lng waypoint; anything else -> address waypoint
@@ -165,28 +164,66 @@ async function enforceTransferBuffer(route, home, apiKey) {
     const { departureStop, departureTime } =
       steps[stepIndex].transitDetails.stopDetails;
     const safeArrivalISO = iso(toMs(departureTime) - MIN_TRANSFER_MIN * 60000);
-    const [alt] = await fetchTransitRoutes(
+    const alts = await fetchTransitRoutes(
       home,
       { location: departureStop.location },
       safeArrivalISO,
       apiKey,
     );
-    const altSteps = alt?.legs?.[0]?.steps;
-    if (!altSteps?.length) return { steps, ok: false };
-    steps = [...altSteps, ...steps.slice(stepIndex)];
+    const best = pickBestPrefix(alts, steps.slice(stepIndex));
+    if (!best) return { steps, ok: false };
+    steps = best;
   }
   return { steps, ok: false };
 }
 
+// Google's first alternative isn't necessarily the one that leaves latest, so
+// splice each onto the remaining route and keep the best: transfer-clean
+// first (a tight one would only get earlier once repaired), then latest leave.
+function pickBestPrefix(alts, tail) {
+  let best = null;
+  for (const alt of alts) {
+    const prefix = alt?.legs?.[0]?.steps;
+    if (!prefix?.length) continue;
+    const steps = [...prefix, ...tail];
+    const clean = getTightestTransfer(steps).minGap >= MIN_TRANSFER_MIN;
+    const leave = summarizeRoute(steps).leaveHouseMs; // tail has transit, never null
+    if (
+      !best ||
+      clean > best.clean ||
+      (clean === best.clean && leave > best.leave)
+    ) {
+      best = { steps, clean, leave };
+    }
+  }
+  return best?.steps ?? null;
+}
+
+// Same line departing at the same time = same vehicle trip.
+const tripKey = (s) => s.legs.map((l) => `${l.line}@${l.departISO}`).join("|");
+function dedupe(summaries) {
+  const seen = new Set();
+  return summaries.filter((s) => {
+    const k = tripKey(s);
+    return !seen.has(k) && seen.add(k);
+  });
+}
+
 // ---- Main -----------------------------------------------------------------
-async function getBestCommuteOption(workArrivalISO, locations = {}) {
+// Returns { ok: true, ... } or { ok: false, error }. Throws on config/API errors.
+async function getBestCommuteOption(
+  workArrivalISO,
+  locations = {},
+  now = Date.now(),
+) {
   const { apiKey, home, work } = resolveConfig(locations);
   const routes = await fetchTransitRoutes(home, work, workArrivalISO, apiKey);
   const workArrivalMs = toMs(workArrivalISO);
   const meetsBuffer = (s) =>
     s.arriveWorkMs <= workArrivalMs - ARRIVAL_BUFFER_MIN * 60000;
+  const notMissed = (s) => s.leaveHouseMs >= now;
 
-  const analyzed = routes
+  const withTransit = routes
     .map((route) => {
       const steps = route.legs?.[0]?.steps ?? [];
       const summary = summarizeRoute(steps);
@@ -199,18 +236,24 @@ async function getBestCommuteOption(workArrivalISO, locations = {}) {
       );
     })
     .filter(Boolean);
+  // Repairs only move departure earlier, so a missed route stays missed.
+  const analyzed = withTransit.filter((a) => notMissed(a.summary));
 
-  // Repairing a tight route can only make it leave earlier, so skip repairs
-  // for routes that can't beat the best already-clean route.
   const clean = analyzed.filter((a) => !a.tight).map((a) => a.summary);
   const bestCleanLeave = Math.max(
     -Infinity,
     ...clean.filter(meetsBuffer).map((s) => s.leaveHouseMs),
   );
+  // A repair keeps the arrival and moves departure earlier, so a tight route
+  // can only win if it already leaves later than the best clean route and,
+  // when some clean route meets the arrival buffer, meets it too.
+  const worthRepairing = (s) =>
+    s.leaveHouseMs > bestCleanLeave &&
+    (bestCleanLeave === -Infinity || meetsBuffer(s));
 
   const repaired = await Promise.all(
     analyzed
-      .filter((a) => a.tight && a.summary.leaveHouseMs > bestCleanLeave)
+      .filter((a) => a.tight && worthRepairing(a.summary))
       .map(async (a) => {
         try {
           const { steps, ok } = await enforceTransferBuffer(
@@ -226,8 +269,20 @@ async function getBestCommuteOption(workArrivalISO, locations = {}) {
       }),
   );
 
-  const candidates = [...clean, ...repaired.filter(Boolean)];
-  if (!candidates.length) return null;
+  const repairedOk = repaired.filter(Boolean);
+  const repairedLive = repairedOk.filter(notMissed);
+  const candidates = dedupe([...clean, ...repairedLive]);
+  if (!candidates.length) {
+    const missed =
+      analyzed.length < withTransit.length ||
+      repairedLive.length < repairedOk.length;
+    return {
+      ok: false,
+      error: missed
+        ? "too late: every viable route leaves before now"
+        : "no viable route found",
+    };
+  }
 
   const buffered = candidates.filter(meetsBuffer);
   const pool = buffered.length ? buffered : candidates;
@@ -264,4 +319,5 @@ module.exports = {
   getTightestTransfer,
   summarizeRoute,
   parseWaypoint,
+  pickBestPrefix,
 };
