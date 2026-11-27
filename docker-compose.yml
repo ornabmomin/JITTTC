@@ -19,4 +19,9 @@ services:
       # DOOR_CUSHION_MIN: 2
       # ARRIVAL_BUFFER_MIN: 3   # 0 = just require arriving by the deadline
       # WALK_TIME_FACTOR: 1     # 1.2 = you walk 20% slower than Google assumes
+      # TTC real-time predictions re-time bus/streetcar rides on every request
+      # (responses then carry live: true). Downloads the TTC schedule (~30 MB)
+      # daily and polls bustime.ttc.ca at most every 20 s while in use.
+      # TTC_LIVE: 1             # 0 = schedule only
+      # LIVE_HORIZON_MIN: 30    # rides further out keep their scheduled times
       # REQUEST_TIMEOUT_MS: 10000

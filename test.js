@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { spawnSync } from "node:child_process";
+import { deflateRawSync } from "node:zlib";
 
 // Must be set before the app modules load: src/config.js reads tuning values
 // at import time, so those modules are imported dynamically further down.
@@ -150,8 +151,11 @@ globalThis.fetch = async (url, opts) => {
 };
 
 const { parseWaypoint } = await import("./src/config.js");
-const { getTightestTransfer, summarizeRoute, pickBestPrefix, pickBestSuffix } = await import("./src/route-analysis.js");
-const { getBestCommuteOption } = await import("./src/commute.js");
+const { getTightestTransfer, summarizeRoute, pickBestPrefix, pickBestSuffix, retimeRoute } = await import("./src/route-analysis.js");
+const { getBestCommuteOption, planCommute, chooseCommute } = await import("./src/commute.js");
+const { decodeTripUpdates } = await import("./src/gtfs-rt.js");
+const { readZipEntries, parseCsv, parseStaticGtfs } = await import("./src/gtfs-static.js");
+const { createLiveIndex, createLiveSource } = await import("./src/live.js");
 const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = await import("./src/server.js");
 
 const best = (main, { now = ms("07:30:00"), arrive = DEADLINE, locations } = {}) => {
@@ -654,6 +658,341 @@ describe("getBestCommuteOption: realistic multi-route response", () => {
 });
 
 // =============================================================================
+// ---- Live-data fixtures -------------------------------------------------------
+// Minimal protobuf and zip encoders, so the TTC feeds can be faked offline.
+const varint = (n) => {
+  const out = [];
+  let v = BigInt.asUintN(64, BigInt(n));
+  do {
+    let b = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v) b |= 0x80;
+    out.push(b);
+  } while (v);
+  return out;
+};
+const pbInt = (field, n) => [...varint(field * 8), ...varint(n)];
+const pbBytes = (field, x) => {
+  const bytes = typeof x === "string" ? [...Buffer.from(x)] : x;
+  return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
+};
+const pbFixed32 = (field) => [...varint(field * 8 + 5), 1, 2, 3, 4];
+const sec = (hms) => ms(hms) / 1000;
+// trips: [{ routeId, tripId?, status?, deleted?, stops: [{ stopId, arr?, dep?, status? }] }], times as "HH:MM:SS"
+const encodeFeed = (trips, timestamp = "08:10:00") =>
+  Buffer.from([
+    ...pbBytes(1, [...pbBytes(1, "2.0"), ...pbInt(3, sec(timestamp))]),
+    ...trips.flatMap((t, i) =>
+      pbBytes(2, [
+        ...pbBytes(1, `e${i}`),
+        ...(t.deleted ? pbInt(2, 1) : []),
+        ...pbBytes(3, [
+          ...pbBytes(1, [...pbBytes(1, t.tripId ?? `t${i}`), ...pbBytes(5, t.routeId), ...(t.status ? pbInt(4, t.status) : [])]),
+          ...pbFixed32(99), // unknown fields must be skipped
+          ...t.stops.flatMap((s) =>
+            pbBytes(2, [
+              ...pbBytes(4, s.stopId),
+              ...(s.arr ? pbBytes(2, [...pbInt(1, -30), ...pbInt(2, sec(s.arr))]) : []), // negative delay: 10-byte varint
+              ...(s.dep ? pbBytes(3, pbInt(2, sec(s.dep))) : []),
+              ...(s.status ? pbInt(5, s.status) : []),
+            ]),
+          ),
+        ]),
+      ]),
+    ),
+  ]);
+
+const makeZip = (files, method = 8) => {
+  const parts = [];
+  const dir = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const raw = Buffer.from(text);
+    const data = method === 8 ? deflateRawSync(raw) : raw;
+    const nm = Buffer.from(name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt16LE(nm.length, 26); // sizes left 0, as in streamed zips
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nm.length, 28);
+    central.writeUInt32LE(offset, 42);
+    parts.push(local, nm, data);
+    dir.push(central, nm);
+    offset += 30 + nm.length + data.length;
+  }
+  const cd = Buffer.concat(dir);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(dir.length / 2, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...parts, cd, eocd]);
+};
+
+// A north-south street served by line "L". Southbound stops sit across the
+// street (~25 m) from the northbound ones.
+const GTFS_FILES = {
+  "routes.txt": "route_id,route_short_name,route_long_name\r\nL1,L,\"Long St, the line\"\r\nM1,M,Other\r\n",
+  "stops.txt": [
+    "﻿stop_id,stop_name,stop_lat,stop_lon",
+    "N1,\"Long St at 1st, NB\",43.7000,-79.4000",
+    "N2,Long St at 2nd,43.7100,-79.4000",
+    "N3,Long St at 3rd,43.7200,-79.4000",
+    "S1,Long St at 1st SB,43.7001,-79.4003",
+    "S3,Long St at 3rd SB,43.7201,-79.4003",
+    "BAD,No position,,",
+  ].join("\n"),
+};
+const GTFS = parseStaticGtfs(makeZip(GTFS_FILES));
+const LL = (lat, lng) => ({ latitude: lat, longitude: lng });
+// Google's view: board line L at 1st, ride to 3rd, scheduled 08:20 -> 08:30.
+const RIDE = { line: "L", from: LL(43.70001, -79.40001), to: LL(43.72001, -79.40001), departMs: ms("08:20:00"), arriveMs: ms("08:30:00") };
+const FEED_TRIPS = [
+  { routeId: "L1", stops: [{ stopId: "N1", arr: "08:15:00" }, { stopId: "N2", arr: "08:20:00" }, { stopId: "N3", arr: "08:25:00" }] },
+  { routeId: "L1", stops: [{ stopId: "S3", arr: "08:10:00" }, { stopId: "S1", arr: "08:21:00" }] }, // southbound
+  { routeId: "L1", stops: [{ stopId: "N1", dep: "08:24:00" }, { stopId: "N3", arr: "08:34:00" }] },
+  { routeId: "L1", status: 3, stops: [{ stopId: "N1", arr: "08:22:00" }, { stopId: "N3", arr: "08:32:00" }] }, // cancelled
+  { routeId: "L1", stops: [{ stopId: "N1", arr: "08:05:00" }, { stopId: "N3", arr: "08:15:00" }] }, // gone
+  { routeId: "L1", stops: [{ stopId: "N1", arr: "08:21:00" }, { stopId: "N2", arr: "08:26:00" }] }, // short turn
+  { routeId: "L1", deleted: true, stops: [{ stopId: "N1", arr: "08:23:00" }, { stopId: "N3", arr: "08:33:00" }] },
+  { routeId: "M1", stops: [{ stopId: "N1", arr: "08:19:00" }, { stopId: "N3", arr: "08:29:00" }] }, // other line
+];
+const liveIndex = (trips = FEED_TRIPS) => createLiveIndex(GTFS, decodeTripUpdates(encodeFeed(trips)));
+const fmt = (opts) => opts?.map((o) => `${new Date(o.departMs).toISOString().slice(11, 16)}-${new Date(o.arriveMs).toISOString().slice(11, 16)}`);
+
+describe("decodeTripUpdates", () => {
+  it("reads the header, trips and stop times, skipping deleted entities and unknown fields", () => {
+    const feed = decodeTripUpdates(encodeFeed(FEED_TRIPS));
+    assert.equal(feed.timestampMs, ms("08:10:00"));
+    assert.equal(feed.trips.length, FEED_TRIPS.length - 1);
+    assert.deepEqual(feed.trips[2], {
+      tripId: "t2",
+      routeId: "L1",
+      status: 0,
+      stops: [
+        { stopId: "N1", arrivalMs: null, departureMs: ms("08:24:00"), status: 0 },
+        { stopId: "N3", arrivalMs: ms("08:34:00"), departureMs: null, status: 0 },
+      ],
+    });
+    assert.equal(feed.trips[3].status, 3);
+  });
+
+  it("rejects corrupt input instead of returning garbage", () => {
+    const buf = encodeFeed(FEED_TRIPS);
+    assert.throws(() => decodeTripUpdates(buf.subarray(0, buf.length - 3)));
+    assert.throws(() => decodeTripUpdates(Buffer.from([0x0a, 0xff])));
+  });
+});
+
+describe("static GTFS", () => {
+  it("parses quoted CSV fields, CRLF line ends and a BOM", () => {
+    assert.deepEqual(parseCsv('﻿a,b\r\n"x, ""y""",2\r\n\r\n3,\n'), [
+      { a: 'x, "y"', b: "2" },
+      { a: "3", b: "" },
+    ]);
+  });
+
+  it("reads deflated and stored zip entries by name", () => {
+    for (const method of [0, 8]) {
+      const out = readZipEntries(makeZip({ "a.txt": "hello", "b.txt": "skip me" }, method), ["a.txt"]);
+      assert.deepEqual(Object.keys(out), ["a.txt"]);
+      assert.equal(out["a.txt"].toString(), "hello");
+    }
+    assert.throws(() => readZipEntries(Buffer.from("not a zip at all, sorry"), ["a.txt"]), /not a zip/);
+  });
+
+  it("maps line names to route ids and keeps stops with positions", () => {
+    assert.deepEqual([...GTFS.routeIds.get("L")], ["L1"]);
+    assert.deepEqual(GTFS.stops.map((s) => s.id), ["N1", "N2", "N3", "S1", "S3"]);
+    assert.deepEqual(GTFS.stops[0], { id: "N1", lat: 43.7, lng: -79.4 });
+    assert.throws(() => parseStaticGtfs(makeZip({ "routes.txt": "route_id\n" })), /missing/);
+  });
+});
+
+describe("live index: matching rides to tracked vehicles", () => {
+  const now = ms("08:10:00");
+
+  it("finds vehicles on the line heading the right way, skipping cancelled, departed and short-turning ones", () => {
+    assert.deepEqual(fmt(liveIndex().options(RIDE, now)), ["08:15-08:25", "08:24-08:34"]);
+  });
+
+  it("only vouches for a ride when a tracked vehicle is due at or after the scheduled one", () => {
+    // Nothing tracked at or after 08:40: the scheduled bus may simply not be out yet.
+    assert.equal(liveIndex().options({ ...RIDE, departMs: ms("08:40:00") }, now), null);
+  });
+
+  it("ignores rides beyond LIVE_HORIZON_MIN, unknown lines and stops it can't place", () => {
+    assert.equal(liveIndex().options(RIDE, ms("07:45:00")), null); // 35 min out
+    assert.equal(liveIndex().options({ ...RIDE, line: "1" }, now), null); // e.g. the subway
+    assert.equal(liveIndex().options({ ...RIDE, to: LL(43.8, -79.4) }, now), null);
+    assert.equal(liveIndex().options({ ...RIDE, from: undefined }, now), null);
+  });
+
+  it("estimates the arrival from the scheduled ride time when the feed has none", () => {
+    const trips = [{ routeId: "L1", stops: [{ stopId: "N1", arr: "08:21:00" }, { stopId: "N3", status: 2 }] }];
+    assert.deepEqual(fmt(liveIndex(trips).options(RIDE, now)), ["08:21-08:31"]);
+  });
+
+  it("skips vehicles that will skip either stop", () => {
+    const trips = [
+      { routeId: "L1", stops: [{ stopId: "N1", arr: "08:21:00", status: 1 }, { stopId: "N3", arr: "08:31:00" }] },
+      { routeId: "L1", stops: [{ stopId: "N1", arr: "08:22:00" }, { stopId: "N3", arr: "08:32:00", status: 1 }] },
+    ];
+    assert.equal(liveIndex(trips).options(RIDE, now), null);
+  });
+});
+
+describe("retimeRoute", () => {
+  // Walk 2 min, bus A 08:20-08:40, walk 1 min, bus B 08:46-08:50, walk 3 min.
+  const R_OK = summarizeRoute(stepsOf(route(W(120), T("08:20:00", "08:40:00", "A", "Home Stop", "X"), W(60), T("08:46:00", "08:50:00", "B", "X2", "Office Stop"), W(180))));
+  const opts = (byLine) => (ride) => byLine[ride.line]?.map(([d, a]) => ({ departMs: ms(d), arriveMs: ms(a) })) ?? null;
+
+  it("leaves the route alone when nothing is live", () => {
+    const r = retimeRoute(R_OK, () => null, ms("08:57:00"));
+    assert.equal(r.leaveHouseMs, R_OK.leaveHouseMs);
+    assert.equal(r.legs.some((l) => l.live), false);
+  });
+
+  it("follows a late first bus, keeping the connection", () => {
+    const r = retimeRoute(R_OK, opts({ A: [["08:23:00", "08:41:00"]] }), ms("08:57:00"));
+    assert.equal(r.leaveHouseMs, ms("08:19:00")); // 08:23 − 2 walk − 2 cushion
+    assert.equal(r.arriveWorkMs, R_OK.arriveWorkMs);
+    assert.deepEqual(
+      { live: r.legs[0].live, departISO: r.legs[0].departISO, scheduledDepartISO: r.legs[0].scheduledDepartISO },
+      { live: true, departISO: isoAt("08:23:00"), scheduledDepartISO: at("08:20:00") },
+    );
+  });
+
+  it("takes the latest vehicle that still makes the connection with MIN_TRANSFER_MIN to spare", () => {
+    // Must reach X by 08:46 − 1 walk − 4 = 08:41.
+    const r = retimeRoute(R_OK, opts({ A: [["08:12:00", "08:32:00"], ["08:21:00", "08:41:00"], ["08:24:00", "08:44:00"]] }), ms("08:57:00"));
+    assert.equal(r.legs[0].departISO, isoAt("08:21:00"));
+  });
+
+  it("re-plans the first bus when the connecting bus is early", () => {
+    const r = retimeRoute(R_OK, opts({ B: [["08:44:00", "08:48:00"]], A: [["08:10:00", "08:30:00"], ["08:20:00", "08:40:00"]] }), ms("08:57:00"));
+    assert.equal(r.legs[0].departISO, isoAt("08:10:00")); // must reach X by 08:39
+    assert.equal(r.arriveWorkMs, ms("08:51:00"));
+  });
+
+  it("drops the route when live data shows a connection can't be made", () => {
+    // B leaves early and A isn't tracked, so the scheduled A is too late.
+    assert.equal(retimeRoute(R_OK, opts({ B: [["08:44:00", "08:48:00"]] }), ms("08:57:00")), null);
+    // The last bus now arrives too late for the target.
+    assert.equal(retimeRoute(R_OK, opts({ B: [["08:52:00", "08:56:00"]] }), ms("08:57:00")), null);
+  });
+});
+
+describe("chooseCommute with live data", () => {
+  const plan = () => planCommute(DEADLINE, {}, ms("07:30:00"));
+  const fakeLive = (byLine) => ({ options: (ride) => byLine[ride.line]?.map(([d, a]) => ({ departMs: ms(d), arriveMs: ms(a) })) ?? null });
+
+  it("re-times the winner and says so", async () => {
+    mockGoogle([Z, N]);
+    const r = chooseCommute(await plan(), { now: ms("08:00:00"), live: fakeLive({ N: [["08:18:00", "08:53:00"]] }) });
+    assert.equal(r.route, "N");
+    assert.equal(r.leaveAtISO, isoAt("08:15:00"));
+    assert.equal(r.arriveAtISO, isoAt("08:54:00"));
+    assert.equal(r.live, true);
+    assert.equal(r.legs[0].scheduledDepartISO, at("08:15:00"));
+  });
+
+  it("switches routes when the planned favourite's bus would miss the buffer", async () => {
+    mockGoogle([Z, N]);
+    const r = chooseCommute(await plan(), { now: ms("07:50:00"), live: fakeLive({ N: [["08:30:00", "08:58:00"]] }) });
+    assert.equal(r.route, "Z");
+    assert.equal(r.live, false);
+  });
+
+  it("reports when live data rules out every route", async () => {
+    mockGoogle([N]);
+    const r = chooseCommute(await plan(), { now: ms("08:00:00"), live: fakeLive({ N: [["08:30:00", "08:58:00"]] }) });
+    assert.deepEqual(r, { ok: false, error: "no viable route found: live data shows every connection missed" });
+  });
+
+  it("drops routes that have left by the time of the response", async () => {
+    mockGoogle([Z, N]);
+    const p = await plan();
+    assert.equal(chooseCommute(p, { now: ms("08:12:00") }).route, "N");
+    assert.match(chooseCommute(p, { now: ms("08:12:01") }).error, /too late/);
+  });
+});
+
+describe("createLiveSource", () => {
+  const CKAN = /package_show\?id=ttc-routes-and-schedules/;
+  let net;
+  const fakeFetch = async (url) => {
+    net.calls.push(url);
+    const body = net.routes.find(([re]) => re.test(url))?.[1];
+    const value = typeof body === "function" ? body() : body;
+    if (value === undefined) return { ok: false, status: 503, arrayBuffer: async () => new ArrayBuffer(0) };
+    const buf = Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value));
+    return { ok: true, status: 200, arrayBuffer: async () => buf };
+  };
+  const feedCalls = () => net.calls.filter((u) => u.includes("gtfsrt")).length;
+
+  beforeEach((t) => {
+    t.mock.method(console, "log", () => {});
+    t.mock.method(console, "warn", () => {});
+    clock = ms("08:10:00");
+    net = {
+      calls: [],
+      routes: [
+        [CKAN, { result: { resources: [{ format: "CSV", url: "x" }, { format: "ZIP", url: "https://example.test/gtfs.zip" }] } }],
+        [/gtfs\.zip/, makeZip(GTFS_FILES)],
+        [/gtfsrt\/trips/, () => encodeFeed(FEED_TRIPS, new Date(clock).toISOString().slice(11, 19))],
+      ],
+    };
+  });
+  afterEach(() => (clock = null));
+
+  it("returns null until the schedule has loaded, without waiting for it", async () => {
+    const src = createLiveSource({ fetch: fakeFetch });
+    assert.equal(await src.snapshot(), null);
+    await src.warm();
+    assert.ok(net.calls.some((u) => /gtfs\.zip/.test(u)), "found the zip through the catalogue");
+    const index = await src.snapshot();
+    assert.deepEqual(fmt(index.options(RIDE, clock)), ["08:15-08:25", "08:24-08:34"]);
+  });
+
+  it("refreshes the feed at most every 20 seconds", async () => {
+    const src = createLiveSource({ fetch: fakeFetch });
+    await src.warm();
+    await src.snapshot();
+    await src.snapshot();
+    assert.equal(feedCalls(), 1);
+    clock += 20000;
+    await src.snapshot();
+    assert.equal(feedCalls(), 2);
+  });
+
+  it("rides out feed failures on the last good data, until it is too old", async () => {
+    const src = createLiveSource({ fetch: fakeFetch });
+    await src.warm();
+    assert.ok(await src.snapshot());
+    net.routes[2][1] = undefined; // feed down
+    clock += 60000;
+    assert.ok(await src.snapshot(), "one-minute-old predictions still count");
+    clock += 3 * 60000;
+    assert.equal(await src.snapshot(), null);
+  });
+
+  it("retries a failed schedule download later, not on every request", async () => {
+    net.routes[1][1] = undefined;
+    const src = createLiveSource({ fetch: fakeFetch });
+    await src.warm();
+    await src.snapshot();
+    await src.snapshot();
+    assert.equal(net.calls.filter((u) => /gtfs\.zip/.test(u)).length, 1);
+  });
+});
+
+// =============================================================================
 describe("HTTP server", () => {
   let server, base;
   const EPOCH = ms("09:00:00") / 1000;
@@ -787,6 +1126,31 @@ describe("HTTP server", () => {
     const calls = google.calls.length;
     await commute();
     assert.equal(google.calls.length, calls);
+  });
+
+  it("applies fresh live data to every response, without re-asking Google", async (t) => {
+    server.close();
+    let byLine = { N: [["08:18:00", "08:53:00"]] };
+    const live = { snapshot: async () => ({ options: (ride) => byLine[ride.line]?.map(([d, a]) => ({ departMs: ms(d), arriveMs: ms(a) })) ?? null }) };
+    server = createServer({ live }).listen(0);
+    await once(server, "listening");
+    base = `http://localhost:${server.address().port}`;
+
+    let r = await commute();
+    assert.equal(r.leaveAtISO, isoAt("08:15:00"));
+    assert.equal(r.leaveInMin, 15);
+    assert.equal(r.live, true);
+    byLine = { N: [["08:20:00", "08:55:00"]] }; // bus fell further behind
+    r = await commute();
+    assert.equal(r.leaveAtISO, isoAt("08:17:00"));
+    assert.equal(google.calls.length, 1);
+
+    // Broken or missing live data falls back to the schedule.
+    t.mock.method(console, "warn", () => {});
+    live.snapshot = async () => ({ options: () => { throw new Error("boom"); } });
+    assert.equal((await commute()).leaveAtISO, isoAt("08:12:00"));
+    live.snapshot = async () => null;
+    assert.equal((await commute()).live, false);
   });
 
   it("drops alternatives that have left from cached responses", async () => {

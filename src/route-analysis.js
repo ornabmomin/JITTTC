@@ -37,47 +37,90 @@ export const getTightestTransfer = (steps) => {
 };
 
 // Returns null for routes with no transit (e.g. walking-only).
+// `legs` is the public description of each ride; `rides` holds the matching
+// timing and stop positions that live re-timing (retimeRoute) works from.
 export const summarizeRoute = (steps) => {
-  const firstIdx = steps.findIndex((s) => s.transitDetails);
-  if (firstIdx === -1) return null;
-  const lastIdx = steps.map((s) => !!s.transitDetails).lastIndexOf(true);
-
-  let initialWalkMs = 0;
-  for (let i = 0; i < firstIdx; i++) initialWalkMs += walkMs(steps[i]);
-  let finalWalkMs = 0;
-  for (let i = lastIdx + 1; i < steps.length; i++)
-    finalWalkMs += walkMs(steps[i]);
-
-  const firstDepartMs = toMs(
-    steps[firstIdx].transitDetails.stopDetails.departureTime,
-  );
-  const leaveHouseMs = firstDepartMs - initialWalkMs - DOOR_CUSHION_MIN * 60000;
-  const arriveWorkMs =
-    toMs(steps[lastIdx].transitDetails.stopDetails.arrivalTime) + finalWalkMs;
-
-  const legs = steps
-    .filter((s) => s.transitDetails)
-    .map((s) => {
-      const td = s.transitDetails;
-      const sd = td.stopDetails;
-      return {
-        line: td.transitLine?.nameShort || td.transitLine?.name || "?",
-        vehicle: td.transitLine?.vehicle?.type,
-        headsign: td.headsign,
-        from: sd.departureStop?.name,
-        departISO: sd.departureTime,
-        to: sd.arrivalStop?.name,
-        arriveISO: sd.arrivalTime,
-      };
+  const legs = [];
+  const rides = [];
+  let walk = 0;
+  for (const step of steps) {
+    const td = step.transitDetails;
+    if (!td) {
+      walk += walkMs(step);
+      continue;
+    }
+    const sd = td.stopDetails;
+    const line = td.transitLine?.nameShort || td.transitLine?.name || "?";
+    legs.push({
+      line,
+      vehicle: td.transitLine?.vehicle?.type,
+      headsign: td.headsign,
+      from: sd.departureStop?.name,
+      departISO: sd.departureTime,
+      to: sd.arrivalStop?.name,
+      arriveISO: sd.arrivalTime,
     });
+    rides.push({
+      line,
+      from: sd.departureStop?.location?.latLng,
+      to: sd.arrivalStop?.location?.latLng,
+      departMs: toMs(sd.departureTime),
+      arriveMs: toMs(sd.arrivalTime),
+      walkBeforeMs: walk,
+    });
+    walk = 0;
+  }
+  if (!rides.length) return null;
+  return timed({ legs, rides, finalWalkMs: walk });
+};
 
+// Derives the route-level times from its rides.
+const timed = (route) => {
+  const first = route.rides[0];
+  const last = route.rides.at(-1);
   return {
-    leaveHouseMs,
-    firstDepartMs,
-    arriveWorkMs,
-    legs,
-    lineNames: legs.map((l) => l.line).join(" → "),
+    ...route,
+    leaveHouseMs: first.departMs - first.walkBeforeMs - DOOR_CUSHION_MIN * 60000,
+    firstDepartMs: first.departMs,
+    arriveWorkMs: last.arriveMs + route.finalWalkMs,
+    lineNames: route.legs.map((l) => l.line).join(" → "),
   };
+};
+
+// Re-times a route against live predictions. `liveOptions(ride)` returns
+// [{ departMs, arriveMs }] for the tracked vehicles that could carry that ride,
+// or null when live data can't vouch for it (the schedule stands). Works
+// backward from `arriveByMs`, taking on each ride the latest vehicle that still
+// makes the next connection with MIN_TRANSFER_MIN to spare. Returns null when
+// the live data shows the route no longer works.
+export const retimeRoute = (route, liveOptions, arriveByMs) => {
+  const rides = route.rides.map((r) => ({ ...r }));
+  const legs = route.legs.map((l) => ({ ...l }));
+  let reachBy = arriveByMs - route.finalWalkMs; // at the alighting stop
+  for (let k = rides.length - 1; k >= 0; k--) {
+    const ride = rides[k];
+    const options = liveOptions(ride);
+    if (options) {
+      let pick = null;
+      for (const o of options)
+        if (o.arriveMs <= reachBy && (!pick || o.departMs > pick.departMs))
+          pick = o;
+      if (!pick) return null;
+      legs[k] = {
+        ...legs[k],
+        departISO: iso(pick.departMs),
+        arriveISO: iso(pick.arriveMs),
+        live: true,
+        scheduledDepartISO: legs[k].departISO,
+      };
+      ride.departMs = pick.departMs;
+      ride.arriveMs = pick.arriveMs;
+    } else if (ride.arriveMs > reachBy) {
+      return null; // a live vehicle later on now leaves too soon to catch
+    }
+    reachBy = ride.departMs - ride.walkBeforeMs - MIN_TRANSFER_MIN * 60000;
+  }
+  return timed({ ...route, legs, rides });
 };
 
 // Google's first alternative isn't necessarily the best, so splice each onto
