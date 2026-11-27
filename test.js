@@ -164,7 +164,37 @@ const { parseWaypoint } = require("./commute");
   await get(`/commute?arrive=${epoch}`); // default env locations, still cached
   assert.strictEqual(fetchCalls, 2);
 
+  // Concurrent identical requests share a single upstream lookup
+  const epoch2 = epoch + 60;
+  const [c1, c2] = await Promise.all([
+    get(`/commute?arrive=${epoch2}`),
+    get(`/commute?arrive=${epoch2}`),
+  ]);
+  assert.strictEqual(fetchCalls, 3, "concurrent requests should be deduped");
+  assert.deepStrictEqual(c1, c2);
+
+  // Epoch milliseconds are accepted too
+  assert.strictEqual((await get(`/commute?arrive=${epoch2 * 1000}`)).ok, true);
+  assert.strictEqual(fetchCalls, 3, "ms epoch should hit the same cache entry");
+
+  // Upstream errors (even non-JSON ones) surface as ok:false and aren't cached
+  const realFetch = global.fetch;
+  global.fetch = async () => ({
+    ok: false,
+    status: 502,
+    json: async () => {
+      throw new SyntaxError("Unexpected token <");
+    },
+  });
+  const failed = await get(`/commute?arrive=${epoch + 120}`);
+  assert.strictEqual(failed.ok, false);
+  assert.match(failed.error, /Routes API 502/);
+  global.fetch = realFetch;
+  assert.strictEqual((await get(`/commute?arrive=${epoch + 120}`)).ok, true);
+
   assert.strictEqual((await get("/commute")).ok, false);
+  assert.strictEqual((await get("/commute?arrive=garbage")).ok, false);
+  assert.strictEqual((await get("/nope")).ok, false);
   assert.strictEqual((await get("/health")).status, "ok");
 
   server.close();
