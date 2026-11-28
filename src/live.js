@@ -23,6 +23,10 @@ import {
 import { parseStaticGtfs, parseStopTimes } from "./gtfs-static.js";
 
 const STOP_RADIUS_M = 60; // Google's stop position vs the TTC's
+// Stepping off one bus onto another on the same route that's waiting where
+// the first one's trip ends. The arrival there is estimated from the
+// schedule, so this leaves a little slack.
+const CHANGE_MIN = 2;
 const FEED_REFRESH_MS = 20 * 1000;
 const FEED_MAX_AGE_MS = 3 * 60 * 1000; // older predictions aren't live
 const FEED_TIMEOUT_MS = 4000;
@@ -55,10 +59,21 @@ export const createLiveIndex = (gtfs, feed) => {
     if (!tripsByRoute.has(trip.routeId)) tripsByRoute.set(trip.routeId, []);
     tripsByRoute.get(trip.routeId).push(trip);
   }
+  const tripsOn = (routeIds) =>
+    [...routeIds].flatMap((id) => tripsByRoute.get(id) ?? []);
   const stopsNear = (p) =>
     new Set(
       gtfs.stops.filter((s) => metres(s, p) <= STOP_RADIUS_M).map((s) => s.id),
     );
+  const stopById = new Map(gtfs.stops.map((s) => [s.id, s]));
+  const nearStop = new Map(); // stop id -> stopsNear(that stop), memoized
+  const stopsNearStop = (id) => {
+    if (!nearStop.has(id)) {
+      const s = stopById.get(id);
+      nearStop.set(id, s ? stopsNear(s) : new Set());
+    }
+    return nearStop.get(id);
+  };
   // Google names branches ("63B", "504C"); the schedule lists the route
   // ("63") and keeps the branch per trip. The stop checks below are what
   // keep a vehicle on another branch from matching.
@@ -71,9 +86,11 @@ export const createLiveIndex = (gtfs, feed) => {
   // ends where the trip does, as many do at subway stations. The schedule for
   // the same trip says whether the vehicle goes on to it, and how long that
   // takes from the last stop the feed does predict.
-  // -> estimated arrival (ms) at the first stop in toIds after the predicted
-  //    ones, or null when the schedule can't vouch for it.
-  const scheduledArrival = (trip, i, departMs, toIds) => {
+  // -> { sched, k, at(n) } where sched is the trip's schedule, k the index in
+  //    it of the last stop the feed lists, and at(n) the estimated arrival
+  //    (ms, or null) at scheduled stop n > k. null when the schedule can't
+  //    vouch for the trip: not in it, or off its stops, e.g. on a detour.
+  const followSchedule = (trip, i, departMs) => {
     const sched = gtfs.trips?.get(trip.tripId);
     if (!sched) return null;
     let k = sched.stops.indexOf(trip.stops[i].stopId);
@@ -82,17 +99,101 @@ export const createLiveIndex = (gtfs, feed) => {
     let fromMs = departMs;
     for (const s of trip.stops.slice(i + 1)) {
       k = sched.stops.indexOf(s.stopId, k + 1);
-      if (k < 0) return null; // off the scheduled stops, e.g. a detour
+      if (k < 0) return null;
       const t = s.arrivalMs ?? s.departureMs;
       if (t != null && s.status !== STOP_SKIPPED) (fromK = k), (fromMs = t);
     }
-    const a = sched.stops.findIndex((id, n) => n > k && toIds.has(id));
-    if (a < 0 || sched.arr[a] < 0 || sched.dep[fromK] < 0) return null;
-    return fromMs + (sched.arr[a] - sched.dep[fromK]) * 1000;
+    const at = (n) =>
+      n <= k || n >= sched.stops.length || sched.arr[n] < 0 || sched.dep[fromK] < 0
+        ? null
+        : fromMs + (sched.arr[n] - sched.dep[fromK]) * 1000;
+    return { sched, k, at };
   };
 
-  // Live [{ departMs, arriveMs }] for a ride, or null when the feed can't
-  // vouch for it: not a TTC bus or streetcar, too far out, or not covered.
+  // A tracked vehicle due at a stop in fromIds -> { i, departMs } or null.
+  const boarding = (trip, fromIds, notBefore) => {
+    const i = trip.stops.findIndex((s) => fromIds.has(s.stopId));
+    if (i < 0) return null;
+    const s = trip.stops[i];
+    if (s.status === STOP_SKIPPED || s.status === STOP_NO_DATA) return null;
+    const departMs = s.departureMs ?? s.arrivalMs;
+    return departMs == null || departMs < notBefore ? null : { i, departMs };
+  };
+
+  // When the vehicle leaving trip stop i at departMs reaches the first stop
+  // in toIds, after it. A trip lists its remaining stops in order, so this
+  // rules out the opposite direction across the street. `untimedMs` is the
+  // ride time to assume when the feed lists that stop without a time.
+  // -> { arriveMs } | { ends } (its schedule, which stops short of toIds:
+  //    a short turn) | null (skips it, or neither feed nor schedule can say)
+  const onward = (trip, i, departMs, toIds, untimedMs) => {
+    const alight = trip.stops.slice(i + 1).find((s) => toIds.has(s.stopId));
+    let arriveMs;
+    if (alight) {
+      if (alight.status === STOP_SKIPPED) return null;
+      arriveMs =
+        alight.arrivalMs ??
+        alight.departureMs ??
+        (untimedMs == null ? null : departMs + untimedMs);
+    } else {
+      const s = followSchedule(trip, i, departMs);
+      if (!s) return null;
+      const a = s.sched.stops.findIndex((id, n) => n > s.k && toIds.has(id));
+      if (a < 0) return { ends: s };
+      arriveMs = s.at(a);
+    }
+    return arriveMs == null || arriveMs < departMs ? null : { arriveMs };
+  };
+
+  // For a vehicle whose trip ends short of toIds: get off where it ends and
+  // take the first tracked vehicle on the route that leaves there CHANGE_MIN
+  // or more later and goes on to toIds. Most 63s from the south end at
+  // Ossington Station, for example, where others wait to start north.
+  // Whether a vehicle, from trip stop i on, comes back past a stop in
+  // fromIds before reaching toIds: the way home from a bus boarded heading
+  // away, around the far end of the line.
+  const comesBack = (trip, i, fromIds, toIds) => {
+    const sched = gtfs.trips?.get(trip.tripId);
+    const k = sched ? sched.stops.indexOf(trip.stops[i].stopId) : -1;
+    const ahead =
+      k >= 0 ? sched.stops.slice(k + 1) : trip.stops.slice(i + 1).map((s) => s.stopId);
+    for (const id of ahead) {
+      if (toIds.has(id)) return false;
+      if (fromIds.has(id)) return true;
+    }
+    return false;
+  };
+
+  // -> { arriveMs, change: { stop, departMs } } | null
+  const changeAtEnd = (trip, s, fromIds, toIds, routeIds) => {
+    const last = s.sched.stops.length - 1;
+    const endMs = s.at(last);
+    if (endMs == null) return null;
+    const endIds = stopsNearStop(s.sched.stops[last]);
+    let best = null;
+    for (const next of tripsOn(routeIds)) {
+      if (next === trip) continue;
+      const b = boarding(next, endIds, endMs + CHANGE_MIN * 60000);
+      if (!b || (best && b.departMs >= best.change.departMs)) continue;
+      if (comesBack(next, b.i, fromIds, toIds)) continue;
+      const o = onward(next, b.i, b.departMs, toIds, null);
+      if (o?.arriveMs != null) {
+        best = {
+          arriveMs: o.arriveMs,
+          change: {
+            stop: stopById.get(s.sched.stops[last])?.name ?? s.sched.stops[last],
+            departMs: b.departMs,
+          },
+        };
+      }
+    }
+    return best;
+  };
+
+  // Live [{ departMs, arriveMs, change? }] for a ride, or null when the feed
+  // can't vouch for it: not a TTC bus or streetcar, too far out, or not
+  // covered. `change` is set when the vehicle you board doesn't go all the
+  // way and you continue on another one (see changeAtEnd).
   const options = (ride, now) => {
     if (!SURFACE.has(ride.vehicle)) return null;
     const routeIds = routeIdsFor(ride.line);
@@ -105,27 +206,13 @@ export const createLiveIndex = (gtfs, feed) => {
     if (!fromIds.size || !toIds.size) return null;
 
     const found = [];
-    for (const routeId of routeIds) {
-      for (const trip of tripsByRoute.get(routeId) ?? []) {
-        // A trip lists its remaining stops in order, so requiring the
-        // alighting stop after the boarding stop rules out the opposite
-        // direction across the street and short turns.
-        const i = trip.stops.findIndex((s) => fromIds.has(s.stopId));
-        if (i < 0) continue;
-        const board = trip.stops[i];
-        if (board.status === STOP_SKIPPED || board.status === STOP_NO_DATA) continue;
-        const departMs = board.departureMs ?? board.arrivalMs;
-        if (departMs == null || departMs < now) continue;
-        const alight = trip.stops.slice(i + 1).find((s) => toIds.has(s.stopId));
-        if (alight?.status === STOP_SKIPPED) continue;
-        const arriveMs = alight
-          ? (alight.arrivalMs ??
-            alight.departureMs ??
-            departMs + (ride.arriveMs - ride.departMs))
-          : scheduledArrival(trip, i, departMs, toIds);
-        if (arriveMs == null || arriveMs < departMs) continue;
-        found.push({ departMs, arriveMs });
-      }
+    for (const trip of tripsOn(routeIds)) {
+      const b = boarding(trip, fromIds, now);
+      if (!b) continue;
+      const o = onward(trip, b.i, b.departMs, toIds, ride.arriveMs - ride.departMs);
+      const via = o?.ends && changeAtEnd(trip, o.ends, fromIds, toIds, routeIds);
+      if (o?.arriveMs != null) found.push({ departMs: b.departMs, arriveMs: o.arriveMs });
+      else if (via) found.push({ departMs: b.departMs, ...via });
     }
     // Vehicles that haven't started their run aren't in the feed yet. If a
     // tracked vehicle is due at or after the scheduled one, everything before
