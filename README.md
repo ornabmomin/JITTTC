@@ -15,7 +15,7 @@ You give it an arrival deadline. It asks the Google Routes API for transit optio
    - **forward:** keep the first part of the trip and catch a later connection, which means arriving later.
 
    A repaired route is kept only if it could still be the winner.
-3. **Re-time with live data (optional).** Each bus and streetcar ride departing within `LIVE_HORIZON_MIN` is matched to vehicles in the TTC's GTFS-Realtime feed, using stop positions from the TTC's BusTime schedule. Google's branch names (`63B`) are matched to the TTC's route numbers (`63`). The feed only predicts about 30 minutes ahead and leaves out each trip's last stop. When your stop isn't in the feed, the arrival time is estimated from the trip's schedule instead. The route is then worked backward from the deadline, catching the latest tracked vehicle that still makes each connection. Subway rides aren't in the feed, so they keep their scheduled times.
+3. **Re-time with live data (optional).** Each bus and streetcar ride departing within `LIVE_HORIZON_MIN` is matched to vehicles in the TTC's GTFS-Realtime feed, using stop positions from the TTC's BusTime schedule. Google's branch names (`63B`) are matched to the TTC's route numbers (`63`). The feed only predicts about 30 minutes ahead and leaves out each trip's last stop. When your stop isn't in the feed, the arrival time is estimated from the trip's schedule instead. When the bus you'd board ends its trip before your stop, as most northbound 63s do at Ossington Station, the ride continues on the first tracked bus on the same route that leaves that stop at least 2 minutes after you get there and goes on to your stop. The leg then says where to change. The route is then worked backward from the deadline, catching the latest tracked vehicle that still makes each connection. Subway rides aren't in the feed, so they keep their scheduled times.
 4. **Choose.** The service picks the route that leaves latest and still meets the arrival buffer. If no route meets the buffer, it picks from routes that meet the hard deadline. Ties go to the earlier arrival.
 
 The Google plan is cached for 3 minutes, and failed lookups are cached for 30 seconds. Step 4, and step 3 when enabled, run again on every request. That keeps the countdown current, drops routes that have already left, and keeps live predictions fresh without extra billed Google calls.
@@ -95,6 +95,7 @@ A successful response looks like this. The values are illustrative, and `legs` i
 
 - `leaveAtISO` already includes the walk to the first stop and `DOOR_CUSHION_MIN`.
 - `live` is `true` when at least one leg was re-timed from real-time predictions. Those legs also include `scheduledDepartISO`.
+- A live leg can also include `change: { at, departISO }`. This means the bus you board ends its trip at `at`, and you continue on another bus on the same line, leaving at `departISO`. The `summary` says so too.
 - `arrivalBufferMet` is `false` when no route arrives `ARRIVAL_BUFFER_MIN` early, so the chosen route only meets the hard deadline.
 - `alternatives` lists up to three runner-up routes.
 

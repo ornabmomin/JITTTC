@@ -86,7 +86,7 @@ export const parseCsv = (text) => {
     .map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i] ?? ""])));
 };
 
-// -> { routeIds: Map<shortName, Set<route_id>>, stops: [{ id, lat, lng }] }
+// -> { routeIds: Map<shortName, Set<route_id>>, stops: [{ id, name, lat, lng }] }
 export const parseStaticGtfs = (zip) => {
   const files = readZipEntries(zip, ["routes.txt", "stops.txt"]);
   if (!files["routes.txt"] || !files["stops.txt"])
@@ -100,6 +100,7 @@ export const parseStaticGtfs = (zip) => {
   const stops = parseCsv(files["stops.txt"].toString("utf8"))
     .map((s) => ({
       id: s.stop_id,
+      name: s.stop_name,
       lat: parseFloat(s.stop_lat), // not +x: +"" is 0, a stop off Africa
       lng: parseFloat(s.stop_lon),
     }))

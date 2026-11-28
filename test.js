@@ -822,7 +822,7 @@ describe("static GTFS", () => {
   it("maps line names to route ids and keeps stops with positions", () => {
     assert.deepEqual([...GTFS.routeIds.get("L")], ["L1"]);
     assert.deepEqual(GTFS.stops.map((s) => s.id), ["N1", "N2", "N3", "S1", "S3"]);
-    assert.deepEqual(GTFS.stops[0], { id: "N1", lat: 43.7, lng: -79.4 });
+    assert.deepEqual(GTFS.stops[0], { id: "N1", name: "Long St at 1st, NB", lat: 43.7, lng: -79.4 });
     assert.throws(() => parseStaticGtfs(makeZip({ "routes.txt": "route_id\n" })), /missing/);
   });
 
@@ -923,6 +923,72 @@ describe("live index: matching rides to tracked vehicles", () => {
   });
 });
 
+// The 63 as the BusTime schedule runs it: most trips from Queen end at
+// Ossington Station, others start there and run north to Eglinton, and a
+// few run straight through without entering the station.
+const OSS_FILES = {
+  "routes.txt": "route_id,route_short_name\nR63,63\nR29,29\n",
+  "stops.txt": [
+    "stop_id,stop_name,stop_lat,stop_lon",
+    "Q,Ossington Ave at Queen St West North Side,43.6448,-79.4190",
+    "M,Ossington Ave at Dundas St West,43.6540,-79.4220",
+    "STN,Ossington Station at Bus Bay 2,43.6623,-79.4265",
+    "STN2,Ossington Station at Bus Bay 3,43.6625,-79.4268", // ~35 m away
+    "E,Oakwood Ave at Eglinton Ave West,43.6969,-79.4427",
+    "QS,Ossington Ave at Queen St West South Side,43.6446,-79.4192", // across the street from Q
+    "K,Atlantic Ave at King St West,43.6390,-79.4180", // the south end of the line
+  ].join("\n"),
+  "stop_times.txt": [
+    "trip_id,arrival_time,departure_time,stop_id,stop_sequence",
+    "SOUTH,08:20:00,08:20:00,Q,1", "SOUTH,08:25:00,08:25:00,M,2", "SOUTH,08:30:00,08:30:00,STN,3",
+    "NORTH,08:35:00,08:35:00,STN,1", "NORTH,08:50:00,08:50:00,E,2",
+    "NORTH3,08:35:00,08:35:00,STN2,1", "NORTH3,08:50:00,08:50:00,E,2",
+    "NORTHX,08:35:00,08:35:00,STN,1", "NORTHX,08:36:00,08:36:00,M,2", // heads back south
+    "THRU,08:20:00,08:20:00,Q,1", "THRU,08:25:00,08:25:00,M,2", "THRU,08:45:00,08:45:00,E,3",
+    "SB,08:20:00,08:20:00,QS,1", "SB,08:26:00,08:26:00,K,2",
+    "NB,08:30:00,08:30:00,K,1", "NB,08:36:00,08:36:00,Q,2", "NB,08:41:00,08:41:00,M,3", "NB,09:01:00,09:01:00,E,4",
+  ].join("\n"),
+};
+const OSS = await loadGtfs(OSS_FILES);
+describe("live index: changing buses where a short turn ends", () => {
+  const now = ms("08:10:00");
+  const RIDE63 = { line: "63B", vehicle: "BUS", from: LL(43.6448, -79.419), to: LL(43.6969, -79.4427), departMs: ms("08:20:00"), arriveMs: ms("08:50:00") };
+  // Due at Dundas 08:27, 2 min late, so at the station about 08:32.
+  const SHORT_TURN = { routeId: "R63", tripId: "SOUTH", stops: [{ stopId: "Q", dep: "08:21:00" }, { stopId: "M", arr: "08:27:00" }] };
+  const waiting = (dep, tripId = "NORTH", stopId = "STN", routeId = "R63") => ({ routeId, tripId, stops: [{ stopId, dep }] });
+  const opts = (trips) => liveIndex(trips, OSS).options(RIDE63, now);
+
+  it("continues on the first bus leaving the station at least CHANGE_MIN after the short turn gets there", () => {
+    const o = opts([SHORT_TURN, waiting("08:33:00"), waiting("08:40:00"), waiting("08:36:00")]);
+    // 08:33 is too tight; 08:36 + 15 scheduled min to Eglinton.
+    assert.deepEqual(fmt(o), ["08:21-08:51"]);
+    assert.deepEqual(o[0].change, { stop: "Ossington Station at Bus Bay 2", departMs: ms("08:36:00") });
+  });
+
+  it("finds the waiting bus at a neighbouring bay", () => {
+    assert.deepEqual(fmt(opts([SHORT_TURN, waiting("08:37:00", "NORTH3", "STN2")])), ["08:21-08:52"]);
+  });
+
+  it("keeps a through bus as a single ride, alongside the change", () => {
+    const thru = { routeId: "R63", tripId: "THRU", stops: [{ stopId: "Q", dep: "08:24:00" }, { stopId: "M", arr: "08:29:00" }] };
+    const o = opts([SHORT_TURN, waiting("08:36:00"), thru]);
+    assert.deepEqual(fmt(o), ["08:21-08:51", "08:24-08:49"]);
+    assert.equal(o[1].change, undefined);
+  });
+
+  it("doesn't vouch for the short turn when no bus that goes on is tracked", () => {
+    assert.equal(opts([SHORT_TURN]), null);
+    assert.equal(opts([SHORT_TURN, waiting("08:33:00")]), null); // leaves too soon
+    assert.equal(opts([SHORT_TURN, waiting("08:36:00", "NORTHX")]), null); // not going north
+    assert.equal(opts([SHORT_TURN, waiting("08:36:00", "NORTH", "STN", "R29")]), null); // another route
+  });
+
+  it("doesn't send you the wrong way, to the end of the line and back past where you got on", () => {
+    const southbound = { routeId: "R63", tripId: "SB", stops: [{ stopId: "QS", dep: "08:21:00" }] };
+    assert.equal(opts([southbound, waiting("08:31:00", "NB", "K")]), null);
+  });
+});
+
 describe("retimeRoute", () => {
   // Walk 2 min, bus A 08:20-08:40, walk 1 min, bus B 08:46-08:50, walk 3 min.
   const R_OK = summarizeRoute(stepsOf(route(W(120), T("08:20:00", "08:40:00", "A", "Home Stop", "X"), W(60), T("08:46:00", "08:50:00", "B", "X2", "Office Stop"), W(180))));
@@ -956,6 +1022,13 @@ describe("retimeRoute", () => {
     assert.equal(r.arriveWorkMs, ms("08:51:00"));
   });
 
+  it("says where to change when the vehicle boarded doesn't go all the way", () => {
+    const change = { stop: "Ossington Station", departMs: ms("08:30:00") };
+    const r = retimeRoute(R_OK, (ride) => (ride.line === "A" ? [{ departMs: ms("08:21:00"), arriveMs: ms("08:41:00"), change }] : null), ms("08:57:00"));
+    assert.deepEqual(r.legs[0].change, { at: "Ossington Station", departISO: isoAt("08:30:00") });
+    assert.equal(r.legs[1].change, undefined);
+  });
+
   it("drops the route when live data shows a connection can't be made", () => {
     // B leaves early and A isn't tracked, so the scheduled A is too late.
     assert.equal(retimeRoute(R_OK, opts({ B: [["08:44:00", "08:48:00"]] }), ms("08:57:00")), null);
@@ -976,6 +1049,14 @@ describe("chooseCommute with live data", () => {
     assert.equal(r.arriveAtISO, isoAt("08:54:00"));
     assert.equal(r.live, true);
     assert.equal(r.legs[0].scheduledDepartISO, at("08:15:00"));
+  });
+
+  it("tells you to change buses in the summary", async () => {
+    mockGoogle([N]);
+    const live = { options: (ride) => [{ departMs: ms("08:18:00"), arriveMs: ms("08:53:00"), change: { stop: "Ossington Station", departMs: ms("08:30:00") } }] };
+    const r = chooseCommute(await plan(), { now: ms("08:00:00"), live });
+    assert.deepEqual(r.legs[0].change, { at: "Ossington Station", departISO: isoAt("08:30:00") });
+    assert.match(r.summary, /^Take N from Home Stop at \S+ \S+ \(change at Ossington Station to the next one, at \S+ \S+\)\. Arrive/);
   });
 
   it("switches routes when the planned favourite's bus would miss the buffer", async () => {

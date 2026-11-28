@@ -225,7 +225,13 @@ export const chooseCommute = (plan, { now = Date.now(), live = null } = {}) => {
   const w = pool[0];
   const legs = w.legs.map((l) => ({ live: false, ...l }));
   const legText = legs
-    .map((l) => `${l.line} from ${l.from} at ${fmtTime(toMs(l.departISO))}`)
+    .map(
+      (l) =>
+        `${l.line} from ${l.from} at ${fmtTime(toMs(l.departISO))}` +
+        (l.change
+          ? ` (change at ${l.change.at} to the next one, at ${fmtTime(toMs(l.change.departISO))})`
+          : ""),
+    )
     .join(", then ");
 
   return {
