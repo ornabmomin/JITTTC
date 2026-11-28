@@ -51,9 +51,10 @@ export const summarizeRoute = (steps) => {
     }
     const sd = td.stopDetails;
     const line = td.transitLine?.nameShort || td.transitLine?.name || "?";
+    const vehicle = td.transitLine?.vehicle?.type;
     legs.push({
       line,
-      vehicle: td.transitLine?.vehicle?.type,
+      vehicle,
       headsign: td.headsign,
       from: sd.departureStop?.name,
       departISO: sd.departureTime,
@@ -62,6 +63,7 @@ export const summarizeRoute = (steps) => {
     });
     rides.push({
       line,
+      vehicle,
       from: sd.departureStop?.location?.latLng,
       to: sd.arrivalStop?.location?.latLng,
       departMs: toMs(sd.departureTime),

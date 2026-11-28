@@ -154,7 +154,7 @@ const { parseWaypoint } = await import("./src/config.js");
 const { getTightestTransfer, summarizeRoute, pickBestPrefix, pickBestSuffix, retimeRoute } = await import("./src/route-analysis.js");
 const { getBestCommuteOption, planCommute, chooseCommute } = await import("./src/commute.js");
 const { decodeTripUpdates } = await import("./src/gtfs-rt.js");
-const { readZipEntries, parseCsv, parseStaticGtfs } = await import("./src/gtfs-static.js");
+const { readZipEntries, parseCsv, parseStaticGtfs, parseStopTimes } = await import("./src/gtfs-static.js");
 const { createLiveIndex, createLiveSource } = await import("./src/live.js");
 const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = await import("./src/server.js");
 
@@ -747,11 +747,24 @@ const GTFS_FILES = {
     "S3,Long St at 3rd SB,43.7201,-79.4003",
     "BAD,No position,,",
   ].join("\n"),
+  // Trip SCHED runs 1st -> 2nd -> 3rd and ends there; SHORT turns back at 2nd.
+  "stop_times.txt": [
+    "trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign",
+    'SCHED,08:20:00,08:20:00,N1,1,"North, to 3rd"',
+    'SCHED,08:25:00,08:25:00,N2,2,"North, to 3rd"',
+    'SCHED,08:30:00,08:30:00,N3,3,"North, to 3rd"',
+    "SHORT,08:20:00,08:20:00,N1,1,",
+    "SHORT,08:25:00,08:25:00,N2,2,",
+  ].join("\n"),
 };
-const GTFS = parseStaticGtfs(makeZip(GTFS_FILES));
+const loadGtfs = async (files) => {
+  const zip = makeZip(files);
+  return { ...parseStaticGtfs(zip), trips: await parseStopTimes(zip) };
+};
+const GTFS = await loadGtfs(GTFS_FILES);
 const LL = (lat, lng) => ({ latitude: lat, longitude: lng });
 // Google's view: board line L at 1st, ride to 3rd, scheduled 08:20 -> 08:30.
-const RIDE = { line: "L", from: LL(43.70001, -79.40001), to: LL(43.72001, -79.40001), departMs: ms("08:20:00"), arriveMs: ms("08:30:00") };
+const RIDE = { line: "L", vehicle: "BUS", from: LL(43.70001, -79.40001), to: LL(43.72001, -79.40001), departMs: ms("08:20:00"), arriveMs: ms("08:30:00") };
 const FEED_TRIPS = [
   { routeId: "L1", stops: [{ stopId: "N1", arr: "08:15:00" }, { stopId: "N2", arr: "08:20:00" }, { stopId: "N3", arr: "08:25:00" }] },
   { routeId: "L1", stops: [{ stopId: "S3", arr: "08:10:00" }, { stopId: "S1", arr: "08:21:00" }] }, // southbound
@@ -762,7 +775,7 @@ const FEED_TRIPS = [
   { routeId: "L1", deleted: true, stops: [{ stopId: "N1", arr: "08:23:00" }, { stopId: "N3", arr: "08:33:00" }] },
   { routeId: "M1", stops: [{ stopId: "N1", arr: "08:19:00" }, { stopId: "N3", arr: "08:29:00" }] }, // other line
 ];
-const liveIndex = (trips = FEED_TRIPS) => createLiveIndex(GTFS, decodeTripUpdates(encodeFeed(trips)));
+const liveIndex = (trips = FEED_TRIPS, gtfs = GTFS) => createLiveIndex(gtfs, decodeTripUpdates(encodeFeed(trips)));
 const fmt = (opts) => opts?.map((o) => `${new Date(o.departMs).toISOString().slice(11, 16)}-${new Date(o.arriveMs).toISOString().slice(11, 16)}`);
 
 describe("decodeTripUpdates", () => {
@@ -812,6 +825,32 @@ describe("static GTFS", () => {
     assert.deepEqual(GTFS.stops[0], { id: "N1", lat: 43.7, lng: -79.4 });
     assert.throws(() => parseStaticGtfs(makeZip({ "routes.txt": "route_id\n" })), /missing/);
   });
+
+  it("reads each trip's stops in order with scheduled times, sharing identical stop lists", async () => {
+    const trips = await parseStopTimes(makeZip({
+      "stop_times.txt": [
+        "\uFEFFtrip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign",
+        'A,23:58:00,23:59:00,X,1,"Night, east"',
+        'A,25:01:30,25:01:30,Z,3,"Night, east"', // out of order, past midnight
+        "A,,,Y,2,", // untimed stop
+        "B,08:00:00,08:00:00,X,1,",
+        "B,08:02:00,08:02:00,Y,2,",
+        "C,09:00:00,09:00:00,X,1,",
+        "B,08:05:00,08:05:00,Z,3,", // B again: merged
+        "C,09:02:00,09:02:00,Y,2,",
+        "C,09:05:00,09:05:00,Z,3,",
+      ].join("\r\n"),
+    }));
+    const a = trips.get("A");
+    assert.deepEqual(a.stops, ["X", "Y", "Z"]);
+    assert.deepEqual([...a.arr], [86280, -1, 90090]);
+    assert.deepEqual([...a.dep], [86340, -1, 90090]);
+    assert.deepEqual([...trips.get("B").arr], [28800, 28920, 29100]);
+    assert.equal(trips.get("B").stops, trips.get("C").stops, "one shared stop list");
+    assert.equal(trips.get("A").stops, trips.get("B").stops);
+    assert.equal((await parseStopTimes(makeZip({ "stops.txt": "stop_id\n" }))).size, 0);
+    await assert.rejects(parseStopTimes(makeZip({ "stop_times.txt": "trip_id,stop_id\nA,X\n" })), /stop_sequence/);
+  });
 });
 
 describe("live index: matching rides to tracked vehicles", () => {
@@ -836,6 +875,43 @@ describe("live index: matching rides to tracked vehicles", () => {
   it("estimates the arrival from the scheduled ride time when the feed has none", () => {
     const trips = [{ routeId: "L1", stops: [{ stopId: "N1", arr: "08:21:00" }, { stopId: "N3", status: 2 }] }];
     assert.deepEqual(fmt(liveIndex(trips).options(RIDE, now)), ["08:21-08:31"]);
+  });
+
+  it("only matches buses and streetcars: the subway's line numbers are shuttle buses in the schedule", () => {
+    assert.deepEqual(fmt(liveIndex().options({ ...RIDE, vehicle: "TRAM" }, now)), ["08:15-08:25", "08:24-08:34"]);
+    assert.equal(liveIndex().options({ ...RIDE, vehicle: "SUBWAY" }, now), null);
+    assert.equal(liveIndex().options({ ...RIDE, vehicle: undefined }, now), null);
+  });
+
+  it("matches a branch Google names (63B) to the route the schedule lists (63)", async () => {
+    const gtfs = await loadGtfs({ ...GTFS_FILES, "routes.txt": "route_id,route_short_name\nL1,63\n" });
+    const opts = (line) => fmt(liveIndex(FEED_TRIPS, gtfs).options({ ...RIDE, line }, now));
+    assert.deepEqual(opts("63B"), ["08:15-08:25", "08:24-08:34"]);
+    assert.deepEqual(opts("63"), opts("63B"));
+    assert.equal(opts("6"), undefined);
+    assert.equal(opts("B63"), undefined);
+  });
+
+  it("when the feed stops short of the alighting stop, estimates the arrival from the trip's schedule", () => {
+    // The feed never lists a trip's last stop. SCHED is due at 2nd at 08:28,
+    // 3 min late; the schedule allows 5 min from 2nd to 3rd.
+    const trips = [{ routeId: "L1", tripId: "SCHED", stops: [{ stopId: "N1", arr: "08:21:00" }, { stopId: "N2", arr: "08:28:00" }] }];
+    assert.deepEqual(fmt(liveIndex(trips).options(RIDE, now)), ["08:21-08:33"]);
+  });
+
+  it("measures from the boarding stop when it is the only one predicted", () => {
+    const trips = [{ routeId: "L1", tripId: "SCHED", stops: [{ stopId: "N1", dep: "08:22:00" }] }];
+    assert.deepEqual(fmt(liveIndex(trips).options(RIDE, now)), ["08:22-08:32"]);
+  });
+
+  it("doesn't estimate when the schedule can't vouch for the trip reaching the alighting stop", () => {
+    const only = (trip) => liveIndex([trip]).options(RIDE, now);
+    // Scheduled to turn back at 2nd.
+    assert.equal(only({ routeId: "L1", tripId: "SHORT", stops: [{ stopId: "N1", arr: "08:21:00" }, { stopId: "N2", arr: "08:26:00" }] }), null);
+    // Not in the schedule.
+    assert.equal(only({ routeId: "L1", tripId: "NEW", stops: [{ stopId: "N1", arr: "08:21:00" }, { stopId: "N2", arr: "08:26:00" }] }), null);
+    // On a detour through a stop the trip doesn't normally serve.
+    assert.equal(only({ routeId: "L1", tripId: "SCHED", stops: [{ stopId: "N1", arr: "08:21:00" }, { stopId: "DETOUR", arr: "08:26:00" }] }), null);
   });
 
   it("skips vehicles that will skip either stop", () => {
@@ -924,7 +1000,7 @@ describe("chooseCommute with live data", () => {
 });
 
 describe("createLiveSource", () => {
-  const CKAN = /package_show\?id=ttc-routes-and-schedules/;
+  const CKAN = /package_show\?id=surface-routes-and-schedules-for-bustime/;
   let net;
   const fakeFetch = async (url) => {
     net.calls.push(url);
