@@ -21,8 +21,9 @@ export const TTC_LIVE = process.env.TTC_LIVE !== "0"; // TTC_LIVE=0 turns it off
 export const LIVE_HORIZON_MIN = num("LIVE_HORIZON_MIN", 30);
 export const TTC_TRIP_UPDATES_URL =
   process.env.TTC_TRIP_UPDATES_URL || "https://bustime.ttc.ca/gtfsrt/trips";
-// Static GTFS zip. Unset: found through Toronto Open Data's catalogue, which
-// survives the TTC republishing it under a new URL.
+// The BusTime static GTFS zip, whose ids match the predictions feed. Unset:
+// found through Toronto Open Data's catalogue, which survives the TTC
+// republishing it under a new URL.
 export const TTC_GTFS_URL = process.env.TTC_GTFS_URL || "";
 
 // "43.64,-79.41" -> lat/lng waypoint; anything else -> address waypoint
