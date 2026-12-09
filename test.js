@@ -153,8 +153,8 @@ globalThis.fetch = async (url, opts) => {
 const { parseWaypoint } = await import("./src/config.js");
 const { getTightestTransfer, summarizeRoute, pickBestPrefix, pickBestSuffix, retimeRoute } = await import("./src/route-analysis.js");
 const { getBestCommuteOption, planCommute, chooseCommute } = await import("./src/commute.js");
-const { decodeTripUpdates, decodeAlerts } = await import("./src/gtfs-rt.js");
-const { readZipEntries, parseCsv, parseStaticGtfs, parseStopTimes } = await import("./src/gtfs-static.js");
+const { decodeTripUpdates, decodeVehiclePositions, decodeAlerts } = await import("./src/gtfs-rt.js");
+const { readZipEntries, parseCsv, parseStaticGtfs, parseStopTimes, parseTripBlocks } = await import("./src/gtfs-static.js");
 const { parseAlert, parseAlerts, alertsFor, applyAlerts, stationKey } = await import("./src/alerts.js");
 const { createLiveIndex, createLiveSource } = await import("./src/live.js");
 const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = await import("./src/server.js");
@@ -678,8 +678,31 @@ const pbBytes = (field, x) => {
   return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
 };
 const pbFixed32 = (field) => [...varint(field * 8 + 5), 1, 2, 3, 4];
+const pbFloat = (field, x) => {
+  const b = Buffer.alloc(4);
+  b.writeFloatLE(x);
+  return [...varint(field * 8 + 5), ...b];
+};
 const sec = (hms) => ms(hms) / 1000;
 const pbHeader = (timestamp) => pbBytes(1, [...pbBytes(1, "2.0"), ...pbInt(3, sec(timestamp))]);
+// vehicles: [{ tripId?, routeId, lat?, lng?, at?: "HH:MM:SS", id?, occupancy?, deleted? }]
+const encodeVehicles = (vehicles, timestamp = "08:10:00") =>
+  Buffer.from([
+    ...pbHeader(timestamp),
+    ...vehicles.flatMap((v, i) =>
+      pbBytes(2, [
+        ...pbBytes(1, `v${i}`),
+        ...(v.deleted ? pbInt(2, 1) : []),
+        ...pbBytes(4, [
+          ...pbBytes(1, [...(v.tripId ? pbBytes(1, v.tripId) : []), ...pbBytes(5, v.routeId)]),
+          ...(v.lat != null ? pbBytes(2, [...pbFloat(1, v.lat), ...pbFloat(2, v.lng), ...pbFloat(3, 90)]) : []),
+          ...pbInt(5, sec(v.at ?? timestamp)),
+          ...pbBytes(8, pbBytes(1, v.id ?? `bus${i}`)),
+          ...(v.occupancy != null ? pbInt(9, v.occupancy) : []),
+        ]),
+      ]),
+    ),
+  ]);
 const translatedString = (pairs) => pairs.flatMap(([text, lang]) => pbBytes(1, [...pbBytes(1, text), ...(lang ? pbBytes(2, lang) : [])]));
 // alerts: [{ id, text, header?, routes?, stops?, periods?: [[start?, end?]], fr? }]
 const encodeAlerts = (alerts, timestamp = "08:10:00") =>
@@ -1125,6 +1148,7 @@ describe("createLiveSource", () => {
         [CKAN, { result: { resources: [{ format: "CSV", url: "x" }, { format: "ZIP", url: "https://example.test/gtfs.zip" }] } }],
         [/gtfs\.zip/, makeZip(GTFS_FILES)],
         [/gtfsrt\/trips/, () => encodeFeed(FEED_TRIPS, new Date(clock).toISOString().slice(11, 19))],
+        [/gtfsrt\/vehicles/, () => encodeVehicles([{ tripId: "t0", routeId: "L1", lat: 43.69, lng: -79.4, occupancy: 5 }], new Date(clock).toISOString().slice(11, 19))],
         [/gtfsrt\/alerts/, () => encodeAlerts([
           { id: "now", text: BYPASS },
           { id: "over", text: SUB_DELAY, periods: [["07:00:00", "08:00:00"]] },
@@ -1166,6 +1190,29 @@ describe("createLiveSource", () => {
     assert.equal(await src.snapshot(), null);
   });
 
+  it("fetches vehicle positions with the predictions, and does without them", async () => {
+    const src = createLiveSource({ fetch: fakeFetch });
+    await src.warm();
+    assert.equal((await src.snapshot()).options(RIDE, clock)[0].occupancy, "full");
+    assert.equal(net.calls.filter((u) => /gtfsrt\/vehicles/.test(u)).length, 1);
+    net.routes[3][1] = undefined; // positions down
+    clock += 4 * 60000;
+    const index = await src.snapshot();
+    assert.deepEqual(fmt(index.options(RIDE, clock)), ["08:15-08:25", "08:24-08:34"], "predictions still served");
+    assert.equal(index.options(RIDE, clock)[0].occupancy, undefined, "positions too old to vouch for anything");
+  });
+
+  it("keeps recent positions, to place a fix taken a minute ago", async () => {
+    const src = createLiveSource({ fetch: fakeFetch });
+    await src.warm();
+    await src.snapshot();
+    clock += 20000;
+    net.routes[3][1] = () => encodeVehicles([{ tripId: "t0", routeId: "L1", lat: 43.699, lng: -79.4 }], new Date(clock).toISOString().slice(11, 19));
+    const index = await src.snapshot();
+    const fix = { lat: 43.6945, lng: -79.4, accuracyM: 10, atMs: ms("08:10:10") }; // halfway between
+    assert.equal(index.aboard(RIDE, fix)?.tripId, "t0");
+  });
+
   it("serves the alerts in effect, parsed, refreshing them every minute", async () => {
     const src = createLiveSource({ fetch: fakeFetch });
     assert.deepEqual((await src.alerts()).map((a) => [a.id, a.effect]), [["now", "closure"]], "no schedule needed");
@@ -1181,7 +1228,7 @@ describe("createLiveSource", () => {
   it("rides out alert feed failures for a while, then reports none", async () => {
     const src = createLiveSource({ fetch: fakeFetch });
     await src.alerts();
-    net.routes[3][1] = undefined;
+    net.routes[4][1] = undefined;
     clock += 5 * 60000;
     assert.equal((await src.alerts()).length, 1);
     clock += 6 * 60000;
@@ -1660,6 +1707,18 @@ describe("trip tracker", () => {
     assert.equal(r.announcementId, 2);
   });
 
+  it("places a fix on the vehicle reported there, over the one due there by its predictions", async () => {
+    const { state, live } = fakeLive();
+    const index = await live.snapshot();
+    index.aboard = (ride, f) => (ride.line === "A" && f.atMs === ms("08:08:30") ? { tripId: "T2", arriveMs: ms("08:24:00") } : null);
+    state.following.T2 = { arriveMs: ms("08:25:00") };
+    const t = tracker([TRIP_A, TRIP_B], live);
+    await start(t);
+    const r = await poll(t, "08:11:00", fixAt(ON_A, "08:08:30"));
+    assert.equal(r.etaISO, isoAt("08:27:00"), "T2, followed by its predictions");
+    assert.deepEqual(r.legs.map((l) => [l.departISO, l.live]), [[isoAt("08:08:30"), true]]);
+  });
+
   it("reports an empty plan as an error", async () => {
     assert.deepEqual(await start(tracker([])), { ok: false, error: "no route found" });
   });
@@ -1739,7 +1798,33 @@ describe("HTTP server: /trip", () => {
 
 // =============================================================================
 // ---- Vehicle positions and service alerts ------------------------------------
-describe("decodeAlerts", () => {
+const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-4, `${a} vs ${b}`);
+
+describe("decodeVehiclePositions and decodeAlerts", () => {
+  it("reads each vehicle's trip, position, time, id and occupancy, leaving out deleted and unplaced ones", () => {
+    const feed = decodeVehiclePositions(
+      encodeVehicles([
+        { tripId: "t1", routeId: "L1", lat: 43.7, lng: -79.4, at: "08:09:40", id: "4001", occupancy: 2 },
+        { routeId: "L1" }, // no position
+        { tripId: "t2", routeId: "L1", lat: 43.71, lng: -79.4, deleted: true },
+        { routeId: "M1", lat: 43.72, lng: -79.41 }, // between trips
+      ]),
+    );
+    assert.equal(feed.timestampMs, ms("08:10:00"));
+    assert.equal(feed.vehicles.length, 2);
+    const [v, idle] = feed.vehicles;
+    close(v.lat, 43.7);
+    close(v.lng, -79.4);
+    assert.deepEqual({ ...v, lat: 0, lng: 0 }, { tripId: "t1", routeId: "L1", vehicleId: "4001", lat: 0, lng: 0, timestampMs: ms("08:09:40"), occupancy: 2 });
+    assert.equal(idle.tripId, null);
+    assert.equal(idle.occupancy, null);
+  });
+
+  it("rejects a truncated position", () => {
+    const buf = encodeVehicles([{ tripId: "t1", routeId: "L1", lat: 43.7, lng: -79.4 }]);
+    assert.throws(() => decodeVehiclePositions(buf.subarray(0, buf.length - 2)));
+  });
+
   it("reads alerts' periods, routes, stops and English text", () => {
     const feed = decodeAlerts(
       encodeAlerts([
@@ -1967,3 +2052,94 @@ describe("chooseCommute with service alerts", () => {
   });
 });
 
+// Line L from 0th to 3rd. G1-G4 run N0 -> N1 -> N3; PRE runs earlier in
+// G1's block.
+const GHOST_FILES = {
+  "routes.txt": "route_id,route_short_name\nL1,L\n",
+  "stops.txt": ["stop_id,stop_name,stop_lat,stop_lon", "N0,0th,43.6900,-79.4000", "N1,1st,43.7000,-79.4000", "N3,3rd,43.7200,-79.4000"].join("\n"),
+  "stop_times.txt": [
+    "trip_id,arrival_time,departure_time,stop_id,stop_sequence",
+    ...["G1", "G2", "G3", "G4", "PRE"].flatMap((t) => [`${t},08:00:00,08:00:00,N0,1`, `${t},08:05:00,08:05:00,N1,2`, `${t},08:15:00,08:15:00,N3,3`]),
+  ].join("\n"),
+  "trips.txt": ["trip_id,route_id,service_id,block_id", "G1,L1,1,BA", "G2,L1,1,BB", "G3,L1,1,BC", "G4,L1,1,BD", "PRE,L1,1,BA", "NOBLOCK,L1,1,"].join("\r\n"),
+};
+const loadGtfsWithBlocks = async (files) => {
+  const zip = makeZip(files);
+  return { ...parseStaticGtfs(zip), trips: await parseStopTimes(zip), blocks: await parseTripBlocks(zip) };
+};
+const GHOST = await loadGtfsWithBlocks(GHOST_FILES);
+const GHOST_TRIPS = [
+  { routeId: "L1", tripId: "G1", stops: [{ stopId: "N1", arr: "08:15:00" }, { stopId: "N3", arr: "08:25:00" }] }, // its block's bus is out
+  { routeId: "L1", tripId: "G2", stops: [{ stopId: "N1", arr: "08:17:00" }, { stopId: "N3", arr: "08:27:00" }] }, // nobody
+  { routeId: "L1", tripId: "G3", stops: [{ stopId: "N0", dep: "08:16:00" }, { stopId: "N1", arr: "08:18:00" }, { stopId: "N3", arr: "08:28:00" }] }, // not started
+  { routeId: "L1", tripId: "G4", stops: [{ stopId: "N1", arr: "08:19:00" }, { stopId: "N3", arr: "08:29:00" }] }, // its bus went quiet
+];
+const GHOST_VEHICLES = [
+  { tripId: "PRE", routeId: "L1", lat: 43.68, lng: -79.4, occupancy: 0 },
+  { tripId: "G3", routeId: "L1", lat: 43.69, lng: -79.4, occupancy: 2 },
+  { tripId: "G4", routeId: "L1", lat: 43.695, lng: -79.4, at: "07:59:00" },
+];
+
+describe("live index: ghost trips and crowding", () => {
+  const RIDE = { line: "L", vehicle: "BUS", from: LL(43.70001, -79.40001), to: LL(43.72001, -79.40001), departMs: ms("08:15:00"), arriveMs: ms("08:25:00") };
+  const index = (vehicles) =>
+    createLiveIndex(GHOST, decodeTripUpdates(encodeFeed(GHOST_TRIPS, "08:10:30")), {
+      vehicles: vehicles && decodeVehiclePositions(encodeVehicles(vehicles, "08:10:30")),
+    });
+
+  it("reads each trip's block", async () => {
+    assert.deepEqual([...GHOST.blocks], [["G1", "BA"], ["G2", "BB"], ["G3", "BC"], ["G4", "BD"], ["PRE", "BA"]]);
+    assert.equal((await parseTripBlocks(makeZip({ "routes.txt": "" }))).size, 0);
+  });
+
+  it("drops trips predicted partway along with no bus on them or their block, or whose bus has gone quiet", () => {
+    const idx = index(GHOST_VEHICLES);
+    assert.deepEqual(idx.options(RIDE, ms("08:10:30")).map((o) => o.tripId), ["G1", "G3"]);
+    assert.equal(idx.ghosts, 2);
+  });
+
+  it("trusts every prediction when there are no vehicle positions", () => {
+    const idx = index(null);
+    assert.deepEqual(idx.options(RIDE, ms("08:10:30")).map((o) => o.tripId), ["G1", "G2", "G3", "G4"]);
+    assert.equal(idx.ghosts, 0);
+  });
+
+  it("says how full the bus on the trip is", () => {
+    const [g1, g3] = index(GHOST_VEHICLES).options(RIDE, ms("08:10:30"));
+    assert.equal(g1.occupancy, undefined, "the block's bus is on another trip");
+    assert.equal(g3.occupancy, "few_seats_available");
+    const r = retimeRoute(summarizeRoute(stepsOf(route(W(60), T("08:18:00", "08:28:00", "L", "Home Stop", "Office Stop"), W(60)))), () => [g3], ms("08:57:00"));
+    assert.equal(r.legs[0].occupancy, "few_seats_available");
+  });
+});
+
+describe("live index: placing a fix on the bus you're on", () => {
+  // SCHED is northbound past 2nd; SB is southbound across the street.
+  const trips = [
+    { routeId: "L1", tripId: "SCHED", stops: [{ stopId: "N2", arr: "08:15:00" }] },
+    { routeId: "L1", tripId: "SB", stops: [{ stopId: "S1", arr: "08:14:00" }] },
+  ];
+  const tracks = new Map([
+    ["SCHED", { routeId: "L1", points: [{ lat: 43.709, lng: -79.4, ms: ms("08:10:00") }, { lat: 43.711, lng: -79.4, ms: ms("08:11:00") }] }],
+    ["SB", { routeId: "L1", points: [{ lat: 43.7101, lng: -79.4003, ms: ms("08:10:30") }] }],
+    ["OTHER", { routeId: "M1", points: [{ lat: 43.71, lng: -79.40005, ms: ms("08:10:30") }] }],
+  ]);
+  const idx = createLiveIndex(GTFS, decodeTripUpdates(encodeFeed(trips)), { tracks });
+  const fix = (lat, hms, accuracyM = 20) => ({ lat, lng: -79.40005, accuracyM, atMs: ms(hms) });
+
+  it("finds the vehicle on the line that was where you were, heading to your stop", () => {
+    // SB is nearer, but going the other way; OTHER is on another line.
+    assert.deepEqual(idx.aboard(RIDE, fix(43.71, "08:10:30")), { tripId: "SCHED", arriveMs: ms("08:20:00") });
+  });
+
+  it("finds nothing too far away, or with no position near the fix's time", () => {
+    assert.equal(idx.aboard(RIDE, fix(43.716, "08:10:30")), null);
+    assert.equal(idx.aboard(RIDE, fix(43.71, "08:04:00")), null);
+    assert.deepEqual(idx.aboard(RIDE, fix(43.7115, "08:11:50")), { tripId: "SCHED", arriveMs: ms("08:20:00") }, "near its last position");
+  });
+
+  it("only places buses and streetcars, and only with positions to go on", () => {
+    assert.equal(idx.aboard({ ...RIDE, vehicle: "SUBWAY" }, fix(43.71, "08:10:30")), null);
+    assert.equal(createLiveIndex(GTFS, decodeTripUpdates(encodeFeed(trips))).aboard(RIDE, fix(43.71, "08:10:30")), null);
+  });
+});

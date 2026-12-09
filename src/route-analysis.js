@@ -118,6 +118,7 @@ export const retimeRoute = (route, liveOptions, arriveByMs) => {
         ...(pick.change && {
           change: { at: pick.change.stop, departISO: iso(pick.change.departMs) },
         }),
+        ...(pick.occupancy && { occupancy: pick.occupancy }),
       };
       ride.departMs = pick.departMs;
       ride.arriveMs = pick.arriveMs;

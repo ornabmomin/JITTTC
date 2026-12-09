@@ -9,20 +9,27 @@
 // The feed's stop and trip ids are those of the TTC's BusTime schedule
 // ("Surface Routes and Schedules for BusTime"), not the main TTC schedule
 // ("TTC Routes and Schedules"), whose ids are unrelated.
+//
+// The vehicle positions feed vouches for the predictions: a trip predicted
+// partway along its route with no bus reporting on it, or on the trip before
+// it in the same block, is a "ghost" and isn't offered. Recent positions are
+// also kept, so a location fix can be matched to the bus you're on.
 import {
   LIVE_HORIZON_MIN,
   TTC_TRIP_UPDATES_URL,
+  TTC_VEHICLES_URL,
   TTC_ALERTS_URL,
   TTC_GTFS_URL,
 } from "./config.js";
 import {
   decodeTripUpdates,
+  decodeVehiclePositions,
   decodeAlerts,
   TRIP_CANCELED,
   STOP_SKIPPED,
   STOP_NO_DATA,
 } from "./gtfs-rt.js";
-import { parseStaticGtfs, parseStopTimes } from "./gtfs-static.js";
+import { parseStaticGtfs, parseStopTimes, parseTripBlocks } from "./gtfs-static.js";
 import { activeAlerts, parseAlerts } from "./alerts.js";
 import { metres } from "./geo.js";
 
@@ -34,6 +41,13 @@ const CHANGE_MIN = 2;
 const FEED_REFRESH_MS = 20 * 1000;
 const FEED_MAX_AGE_MS = 3 * 60 * 1000; // older predictions aren't live
 const FEED_TIMEOUT_MS = 4000;
+// A vehicle that hasn't reported for this long isn't vouching for its trip.
+const VEHICLE_STALE_MS = 10 * 60 * 1000;
+const TRACK_KEEP_MS = 15 * 60 * 1000; // recent positions kept per trip
+const TRACK_GAP_MS = 3 * 60 * 1000; // positions further apart aren't interpolated
+const TRACK_MATCH_MS = 60 * 1000; // a lone position this far from a fix's time can still place it
+const VEHICLE_NEAR_M = 100; // plus the fix's accuracy and how far a bus goes in the gap
+const BUS_MPS = 10;
 const ALERTS_REFRESH_MS = 60 * 1000;
 const ALERTS_MAX_AGE_MS = 10 * 60 * 1000;
 const GTFS_REFRESH_MS = 24 * 60 * 60 * 1000;
@@ -49,14 +63,80 @@ const SURFACE = new Set(["BUS", "TROLLEYBUS", "TRAM"]);
 const point = (latLng) =>
   latLng && { lat: latLng.latitude, lng: latLng.longitude };
 
-// gtfs: from parseStaticGtfs. feed: from decodeTripUpdates.
-// -> { feedTimestampMs, options(ride, now), following(tripId, ride) }
-export const createLiveIndex = (gtfs, feed) => {
+// GTFS-RT OccupancyStatus.
+const OCCUPANCY = [
+  "empty",
+  "many_seats_available",
+  "few_seats_available",
+  "standing_room_only",
+  "crushed_standing_room_only",
+  "full",
+  "not_accepting_passengers",
+];
+
+// Where a vehicle was at time t, from its recent positions (oldest first):
+// between two, along the line joining them; otherwise its nearest in time.
+// -> { lat, lng, slackMs } (how far off in time the estimate may be) | null
+const positionAt = (points, t) => {
+  let i = points.findIndex((p) => p.ms > t);
+  if (i < 0) i = points.length;
+  const before = points[i - 1];
+  const after = points[i];
+  if (before && after && after.ms - before.ms <= TRACK_GAP_MS) {
+    const f = (t - before.ms) / (after.ms - before.ms);
+    return {
+      lat: before.lat + f * (after.lat - before.lat),
+      lng: before.lng + f * (after.lng - before.lng),
+      slackMs: Math.min(t - before.ms, after.ms - t),
+    };
+  }
+  const near = [before, after]
+    .filter(Boolean)
+    .sort((a, b) => Math.abs(a.ms - t) - Math.abs(b.ms - t))[0];
+  if (!near || Math.abs(near.ms - t) > TRACK_MATCH_MS) return null;
+  return { lat: near.lat, lng: near.lng, slackMs: Math.abs(near.ms - t) };
+};
+
+// gtfs: from parseStaticGtfs (with trips and blocks). feed: from
+// decodeTripUpdates. vehicles: from decodeVehiclePositions, or null when
+// there are no current positions, which turns ghost filtering off. tracks:
+// Map<tripId, { routeId, points: [{ lat, lng, ms }] }> of recent positions.
+// -> { feedTimestampMs, ghosts, options(ride, now), following(tripId, ride),
+//      aboard(ride, fix) }
+export const createLiveIndex = (gtfs, feed, { vehicles = null, tracks = null } = {}) => {
+  const vehicleOn = new Map(); // tripId -> its vehicle
+  const busyBlocks = new Set(); // blocks with a vehicle out on them
+  for (const v of vehicles?.vehicles ?? []) {
+    if (!v.tripId) continue;
+    vehicleOn.set(v.tripId, v);
+    const block = gtfs.blocks?.get(v.tripId);
+    if (block) busyBlocks.add(block);
+  }
+  const vehiclesAsOf = vehicles?.timestampMs ?? feed.timestampMs;
+  // Predicted as already partway along, yet no vehicle is on it or on the
+  // block it belongs to; or its vehicle has gone quiet. A trip that hasn't
+  // started has no vehicle yet when its bus is still coming from the garage.
+  const isGhost = (trip) => {
+    if (!vehicles) return false;
+    const v = vehicleOn.get(trip.tripId);
+    if (v) return v.timestampMs != null && vehiclesAsOf - v.timestampMs > VEHICLE_STALE_MS;
+    const sched = gtfs.trips?.get(trip.tripId);
+    const k = sched && trip.stops.length ? sched.stops.indexOf(trip.stops[0].stopId) : -1;
+    if (k <= 0) return false;
+    const block = gtfs.blocks?.get(trip.tripId);
+    return !(block && busyBlocks.has(block));
+  };
+
   const tripsByRoute = new Map();
   const tripById = new Map();
+  let ghosts = 0;
   for (const trip of feed.trips) {
     tripById.set(trip.tripId, trip);
     if (trip.status === TRIP_CANCELED) continue;
+    if (isGhost(trip)) {
+      ghosts++;
+      continue;
+    }
     if (!tripsByRoute.has(trip.routeId)) tripsByRoute.set(trip.routeId, []);
     tripsByRoute.get(trip.routeId).push(trip);
   }
@@ -213,8 +293,10 @@ export const createLiveIndex = (gtfs, feed) => {
       const o = onward(trip, b.i, b.departMs, toIds, ride.arriveMs - ride.departMs);
       const via = o?.ends && changeAtEnd(trip, o.ends, fromIds, toIds, routeIds);
       const { tripId } = trip;
-      if (o?.arriveMs != null) found.push({ tripId, departMs: b.departMs, arriveMs: o.arriveMs });
-      else if (via) found.push({ tripId, departMs: b.departMs, ...via });
+      const occupancy = OCCUPANCY[vehicleOn.get(tripId)?.occupancy];
+      const extra = occupancy ? { occupancy } : {};
+      if (o?.arriveMs != null) found.push({ tripId, departMs: b.departMs, arriveMs: o.arriveMs, ...extra });
+      else if (via) found.push({ tripId, departMs: b.departMs, ...via, ...extra });
     }
     // Vehicles that haven't started their run aren't in the feed yet. If a
     // tracked vehicle is due at or after the scheduled one, everything before
@@ -248,7 +330,29 @@ export const createLiveIndex = (gtfs, feed) => {
     return null;
   };
 
-  return { feedTimestampMs: feed.timestampMs, options, following };
+  // For a location fix on a ride: the tracked vehicle on that line that was
+  // where you were when the fix was taken, and still has your stop ahead.
+  // -> { tripId, arriveMs, change? } | null (none placed there)
+  const aboard = (ride, fix) => {
+    if (!tracks || !SURFACE.has(ride.vehicle)) return null;
+    const routeIds = routeIdsFor(ride.line);
+    if (!routeIds) return null;
+    let best = null;
+    for (const [tripId, track] of tracks) {
+      if (!routeIds.has(track.routeId)) continue;
+      const p = positionAt(track.points, fix.atMs);
+      if (!p) continue;
+      const d = metres(p, fix);
+      const reach = VEHICLE_NEAR_M + (fix.accuracyM ?? 0) + (BUS_MPS * p.slackMs) / 1000;
+      if (d > reach || (best && d >= best.d)) continue;
+      // Also rules out a bus going the other way along the same street.
+      const f = following(tripId, ride);
+      if (f?.arriveMs != null) best = { d, tripId, f };
+    }
+    return best && { tripId: best.tripId, arriveMs: best.f.arriveMs, ...(best.f.change && { change: best.f.change }) };
+  };
+
+  return { feedTimestampMs: feed.timestampMs, ghosts, options, following, aboard };
 };
 
 const download = async (fetchFn, url, timeoutMs) => {
@@ -267,28 +371,37 @@ const findGtfsZip = async (fetchFn) => {
   return zip.url;
 };
 
-// Keeps the static schedule (daily), the predictions feed (every 20 s) and
-// the service alerts (every minute) fresh. Failures are logged and leave the
-// last good data in place; with no usable predictions, snapshot() returns
-// null and plans use the schedule.
+// Keeps the static schedule (daily), the predictions and vehicle positions
+// (every 20 s) and the service alerts (every minute) fresh. Failures are
+// logged and leave the last good data in place; with no usable predictions,
+// snapshot() returns null and plans use the schedule.
 export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}) => {
   let gtfs = null;
   let gtfsNextAt = 0;
   let gtfsLoading = null;
   let feed = null;
+  let vehicles = null;
   let feedNextAt = 0;
   let feedLoading = null;
   let index = null;
+  let indexVehicles = null; // the vehicles `index` was built with
+  const tracks = new Map(); // tripId -> { routeId, points }
   let alerts = null; // { list, receivedMs }
   let alertsNextAt = 0;
   let alertsLoading = null;
+
+  const asOf = (f) => f.timestampMs ?? f.receivedMs;
 
   const loadGtfs = () =>
     (gtfsLoading ??= (async () => {
       try {
         const url = await findGtfsZip(fetchFn);
         const zip = await download(fetchFn, url, GTFS_TIMEOUT_MS);
-        gtfs = { ...parseStaticGtfs(zip), trips: await parseStopTimes(zip) };
+        gtfs = {
+          ...parseStaticGtfs(zip),
+          trips: await parseStopTimes(zip),
+          blocks: await parseTripBlocks(zip),
+        };
         index = null;
         gtfsNextAt = Date.now() + GTFS_REFRESH_MS;
         console.log(
@@ -302,19 +415,39 @@ export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}
       }
     })());
 
+  // Adds the latest positions to each trip's recent ones, dropping old ones.
+  const record = (v) => {
+    const now = Date.now();
+    for (const x of v.vehicles) {
+      if (!x.tripId) continue;
+      const ms = x.timestampMs ?? asOf(v);
+      let t = tracks.get(x.tripId);
+      if (!t) tracks.set(x.tripId, (t = { routeId: x.routeId, points: [] }));
+      if (!(t.points.at(-1)?.ms >= ms)) t.points.push({ lat: x.lat, lng: x.lng, ms });
+    }
+    for (const [id, t] of tracks) {
+      t.points = t.points.filter((p) => now - p.ms <= TRACK_KEEP_MS);
+      if (!t.points.length) tracks.delete(id);
+    }
+  };
+
   const loadFeed = () =>
     (feedLoading ??= (async () => {
       feedNextAt = Date.now() + FEED_REFRESH_MS;
-      try {
-        const buf = await download(fetchFn, TTC_TRIP_UPDATES_URL, FEED_TIMEOUT_MS);
-        feed = decodeTripUpdates(buf);
-        feed.receivedMs = Date.now();
+      const [trips, positions] = await Promise.allSettled([
+        download(fetchFn, TTC_TRIP_UPDATES_URL, FEED_TIMEOUT_MS).then(decodeTripUpdates),
+        download(fetchFn, TTC_VEHICLES_URL, FEED_TIMEOUT_MS).then(decodeVehiclePositions),
+      ]);
+      if (trips.status === "fulfilled") {
+        feed = { ...trips.value, receivedMs: Date.now() };
         index = null;
-      } catch (err) {
-        console.warn("TTC live feed unavailable:", err.message);
-      } finally {
-        feedLoading = null;
-      }
+      } else console.warn("TTC live feed unavailable:", trips.reason?.message);
+      if (positions.status === "fulfilled") {
+        vehicles = { ...positions.value, receivedMs: Date.now() };
+        record(vehicles);
+        index = null;
+      } else console.warn("TTC vehicle positions unavailable:", positions.reason?.message);
+      feedLoading = null;
     })());
 
   const loadAlerts = () =>
@@ -340,10 +473,13 @@ export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}
       if (now >= gtfsNextAt) loadGtfs();
       if (!gtfs) return null;
       if (now >= feedNextAt) await loadFeed();
-      if (!feed) return null;
-      const asOf = feed.timestampMs ?? feed.receivedMs;
-      if (now - asOf > FEED_MAX_AGE_MS) return null;
-      return (index ??= createLiveIndex(gtfs, feed));
+      if (!feed || now - asOf(feed) > FEED_MAX_AGE_MS) return null;
+      const v = vehicles && now - asOf(vehicles) <= FEED_MAX_AGE_MS ? vehicles : null;
+      if (!index || indexVehicles !== v) {
+        index = createLiveIndex(gtfs, feed, { vehicles: v, tracks });
+        indexVehicles = v;
+      }
+      return index;
     },
 
     // -> the service alerts in effect, parsed (see alerts.js); [] when there

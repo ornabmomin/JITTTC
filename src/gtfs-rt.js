@@ -1,5 +1,5 @@
-// Decodes the parts of the GTFS-Realtime TripUpdates and Alerts feeds this
-// service uses.
+// Decodes the parts of the GTFS-Realtime TripUpdates, VehiclePositions and
+// Alerts feeds this service uses.
 // The protobuf wire format is simple and these fields have been stable since
 // GTFS-RT 1.0, so this avoids a protobuf toolchain dependency.
 // Spec: https://gtfs.org/documentation/realtime/proto/
@@ -27,8 +27,9 @@ const readVarint = (buf, pos) => {
 };
 
 // Calls fn(field, value) for each field in buf[start, end). Varints arrive as
-// numbers; length-delimited fields as [start, end) offsets; fixed-width
-// fields are skipped (none of the fields read here use them).
+// numbers; length-delimited fields as [start, end) offsets; 32-bit fields as
+// floats (the only ones read are a vehicle's position); 64-bit fields are
+// skipped.
 const eachField = (buf, start, end, fn) => {
   let pos = start;
   while (pos < end) {
@@ -47,8 +48,11 @@ const eachField = (buf, start, end, fn) => {
       fn(field, [pos, pos + len]);
       pos += len;
     } else if (wire === 1) pos += 8;
-    else if (wire === 5) pos += 4;
-    else throw new Error(`unsupported wire type ${wire}`);
+    else if (wire === 5) {
+      if (pos + 4 > end) throw new Error("truncated fixed32");
+      fn(field, buf.readFloatLE(pos));
+      pos += 4;
+    } else throw new Error(`unsupported wire type ${wire}`);
   }
   if (pos !== end) throw new Error("truncated message");
 };
@@ -95,7 +99,7 @@ const tripUpdate = (buf, range) => {
 };
 
 // Calls fn(range, entityId) with field `kind` of each entity that isn't
-// deleted (3: TripUpdate, 5: Alert). -> the feed header's
+// deleted (3: TripUpdate, 4: VehiclePosition, 5: Alert). -> the feed header's
 // timestamp (ms), or null.
 const eachEntity = (buf, kind, fn) => {
   let timestampMs = null;
@@ -125,6 +129,49 @@ export const decodeTripUpdates = (buf) => {
   const trips = [];
   const timestampMs = eachEntity(buf, 3, (range) => trips.push(tripUpdate(buf, range)));
   return { timestampMs, trips };
+};
+
+const vehiclePosition = (buf, range) => {
+  const v = {
+    tripId: null,
+    routeId: null,
+    vehicleId: null,
+    lat: null,
+    lng: null,
+    timestampMs: null,
+    occupancy: null,
+  };
+  eachField(buf, ...range, (f, x) => {
+    if (f === 1) {
+      eachField(buf, ...x, (tf, tv) => {
+        if (tf === 1) v.tripId = str(buf, tv);
+        else if (tf === 5) v.routeId = str(buf, tv);
+      });
+    } else if (f === 2) {
+      eachField(buf, ...x, (pf, pv) => {
+        if (pf === 1) v.lat = pv;
+        else if (pf === 2) v.lng = pv;
+      });
+    } else if (f === 5) v.timestampMs = x * 1000;
+    else if (f === 8) {
+      eachField(buf, ...x, (df, dv) => {
+        if (df === 1) v.vehicleId = str(buf, dv);
+      });
+    } else if (f === 9) v.occupancy = x;
+  });
+  return v;
+};
+
+// -> { timestampMs, vehicles: [{ tripId, routeId, vehicleId, lat, lng,
+//      timestampMs, occupancy }] }   (null where absent; occupancy is the
+//      OccupancyStatus number). Vehicles without a position are left out.
+export const decodeVehiclePositions = (buf) => {
+  const vehicles = [];
+  const timestampMs = eachEntity(buf, 4, (range) => {
+    const v = vehiclePosition(buf, range);
+    if (Number.isFinite(v.lat) && Number.isFinite(v.lng)) vehicles.push(v);
+  });
+  return { timestampMs, vehicles };
 };
 
 // TranslatedString -> its English text, else its first.

@@ -12,7 +12,10 @@
 // first vehicle once you're at the stop. Bus and streetcar times come from
 // the TTC's live predictions. Each poll records the vehicles due at every
 // stop you might board at, so after one leaves, its predictions can still be
-// followed to your stop. That keeps the ETA moving between fixes.
+// followed to your stop. That keeps the ETA moving between fixes. A fix on a
+// bus or streetcar ride is matched to the vehicle that was there at the time,
+// from the TTC's vehicle positions, when one was; otherwise to the one due
+// there then by its predictions.
 //
 // Service alerts about the rides still ahead are reported and announced, and
 // a subway delay is added to the ride (see alerts.js).
@@ -141,9 +144,24 @@ const catchVehicle = (s, readyAt, now, index) => {
 };
 
 // You're `frac` along ride segment s at time `at`: which vehicle is it?
-// The tracked one that left the stop when it would have to be there then.
-const identify = (s, frac, at, now, index) => {
+// The one whose reported position was where you were (`fix`), if any;
+// otherwise the tracked one that left the stop when it would have to be
+// there then.
+const identify = (s, frac, at, now, index, fix) => {
   track(s, at, now, index);
+  const hit = fix && index?.aboard?.(s.ride, fix);
+  if (hit) {
+    const seen = s.seen.get(hit.tripId);
+    const dur = s.ride.arriveMs - s.ride.departMs;
+    return {
+      departMs: Math.min(seen?.departMs ?? at - frac * dur, at),
+      arriveMs: hit.arriveMs,
+      tripId: hit.tripId,
+      live: true,
+      ...(seen?.occupancy && { occupancy: seen.occupancy }),
+      ...(hit.change && { change: hit.change }),
+    };
+  }
   let pick = null;
   let bestErr = MATCH_TIME_MS;
   for (const v of s.seen.values()) {
@@ -192,7 +210,7 @@ const locate = (c, fix) => {
   return best;
 };
 
-const anchorAt = (c, m, at, now, index) => {
+const anchorAt = (c, m, at, now, index, fix) => {
   const s = c.segs[m.i];
   if (s.type === "walk") return { seg: m.i, frac: m.frac, at };
   const prev = c.anchor;
@@ -202,7 +220,7 @@ const anchorAt = (c, m, at, now, index) => {
     seg: m.i,
     frac: m.frac,
     at,
-    vehicle: aboard ? prev.vehicle : identify(s, m.frac, at, now, index),
+    vehicle: aboard ? prev.vehicle : identify(s, m.frac, at, now, index, fix),
   };
 };
 
@@ -244,6 +262,7 @@ const rideLegs = (c, sim) =>
         arriveISO: iso(end),
         live: !!v.live,
         ...(v.change && { change: { at: v.change.stop, departISO: iso(v.change.departMs) } }),
+        ...(v.occupancy && { occupancy: v.occupancy }),
         ...(s.alerts?.length && { alerts: s.alerts }),
         ...(!v.tripId && s.delayMs && { delayMin: Math.round(s.delayMs / MIN_MS) }),
       };
@@ -353,7 +372,7 @@ export const createTripTracker = ({ plan, live = null }) => {
         if (!m) continue;
         if (m.dist > limit) c.alive = false;
         else {
-          c.anchor = anchorAt(c, m, fix.atMs, now, index);
+          c.anchor = anchorAt(c, m, fix.atMs, now, index, fix);
           c.lastDist = m.dist;
         }
       }

@@ -7,20 +7,24 @@
 //      each to the trip's last stop (which the feed never lists) and named
 //      with a branch letter, as Google names lines ("63X"),
 //   3. reports the next live 63s from Ossington & Queen to Ossington Station,
-//   4. lists the service alerts that concern a line or route, as read.
+//   4. confirms vehicle positions are on the predicted trips, and counts the
+//      ghosts (trips predicted partway along with no bus),
+//   5. lists the service alerts that concern a line or route, as read.
 // Exits non-zero if live matching looks broken.
 import { readFileSync } from "node:fs";
 import {
   parseStaticGtfs,
   parseStopTimes,
+  parseTripBlocks,
   readZipEntries,
   parseCsv,
 } from "../src/gtfs-static.js";
-import { decodeTripUpdates, decodeAlerts } from "../src/gtfs-rt.js";
+import { decodeTripUpdates, decodeVehiclePositions, decodeAlerts } from "../src/gtfs-rt.js";
 import { createLiveIndex } from "../src/live.js";
 import { activeAlerts, parseAlerts } from "../src/alerts.js";
 import {
   TTC_TRIP_UPDATES_URL,
+  TTC_VEHICLES_URL,
   TTC_ALERTS_URL,
   TTC_GTFS_URL,
 } from "../src/config.js";
@@ -59,8 +63,15 @@ if (process.argv[2]) {
   console.log(`downloading ${url}`);
   zip = await get(url);
 }
-const gtfs = { ...parseStaticGtfs(zip), trips: await parseStopTimes(zip) };
-const feed = decodeTripUpdates(await get(TTC_TRIP_UPDATES_URL));
+const gtfs = {
+  ...parseStaticGtfs(zip),
+  trips: await parseStopTimes(zip),
+  blocks: await parseTripBlocks(zip),
+};
+const [feed, vehicles] = await Promise.all([
+  get(TTC_TRIP_UPDATES_URL).then(decodeTripUpdates),
+  get(TTC_VEHICLES_URL).then(decodeVehiclePositions),
+]);
 const now = feed.timestampMs ?? Date.now();
 const live = createLiveIndex(gtfs, feed);
 const stop = new Map(gtfs.stops.map((s) => [s.id, s]));
@@ -151,10 +162,26 @@ if (from && to) {
   } else console.log("   no live 63s right now (normal late at night)");
 } else console.log("   stops not found in this schedule");
 
-// 4. Service alerts, as read.
+// 4. Vehicle positions: on trips the predictions know, and how many
+// predicted trips no bus vouches for.
+const predicted = new Set(feed.trips.map((t) => t.tripId));
+const onTrips = vehicles.vehicles.filter((v) => v.tripId);
+const known4 = onTrips.filter((v) => predicted.has(v.tripId)).length;
+const vouched = createLiveIndex(gtfs, feed, { vehicles });
+const occ = {};
+for (const v of vehicles.vehicles) occ[v.occupancy ?? "none"] = (occ[v.occupancy ?? "none"] ?? 0) + 1;
+console.log(`\n4. vehicle positions: ${vehicles.vehicles.length}, ${onTrips.length} on a trip; ${pct(known4, onTrips.length || 1)} of those trips are predicted`);
+console.log(`   ghosts (predicted partway along, no bus): ${vouched.ghosts} of ${feed.trips.length} predicted trips`);
+console.log(`   occupancy codes: ${JSON.stringify(occ)}`);
+if (!onTrips.length || known4 / onTrips.length < 0.7) {
+  console.log("   FAIL: vehicle positions don't match the predicted trips");
+  ok = false;
+}
+
+// 5. Service alerts, as read.
 const raw = decodeAlerts(await get(TTC_ALERTS_URL));
 const alerts = activeAlerts(parseAlerts(raw), Date.now());
-console.log(`\n4. service alerts: ${raw.alerts.length}, ${alerts.length} about a line or route`);
+console.log(`\n5. service alerts: ${raw.alerts.length}, ${alerts.length} about a line or route`);
 for (const a of alerts) {
   const where = a.span ? ` ${a.span.join(" to ")}` : a.at.length ? ` at ${a.at.join(", ")}` : "";
   const subject = a.lines.length ? `Line ${a.lines.join("/")}` : a.routes.join("/");

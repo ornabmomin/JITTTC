@@ -1,6 +1,7 @@
 // Reads what this service needs out of a static GTFS zip: routes.txt and
 // stops.txt whole, and stop_times.txt (hundreds of MB unpacked) streamed into
-// a compact per-trip schedule. No I/O beyond the zip buffer it is given.
+// a compact per-trip schedule, and trips.txt streamed for each trip's block.
+// No I/O beyond the zip buffer it is given.
 import { inflateRawSync, createInflateRaw } from "node:zlib";
 import { Readable } from "node:stream";
 import { createInterface } from "node:readline";
@@ -228,4 +229,30 @@ export const parseStopTimes = async (zip) => {
     trips.set(id, { stops, arr: arr.subarray(at, end), dep: dep.subarray(at, end) });
   }
   return trips;
+};
+
+// trips.txt -> Map<trip_id, block_id>: which trips one vehicle runs in turn.
+// Trips without a block are left out. Empty if trips.txt is missing.
+export const parseTripBlocks = async (zip) => {
+  const blocks = new Map();
+  const ids = new Map(); // one string per block id
+  let col = null;
+  let last = 0;
+  for await (const line of zipLines(zip, "trips.txt")) {
+    if (!col) {
+      const keys = splitCsvLine(line.replace(/^﻿/, ""), Infinity).map((k) => k.trim());
+      col = Object.fromEntries(keys.map((k, i) => [k, i]));
+      if (!("trip_id" in col) || !("block_id" in col)) return blocks;
+      last = Math.max(col.trip_id, col.block_id);
+      continue;
+    }
+    if (!line) continue;
+    const f = splitCsvLine(line, last);
+    const raw = f[col.block_id];
+    if (!raw) continue;
+    let block = ids.get(raw);
+    if (block === undefined) ids.set(raw, (block = raw));
+    blocks.set(f[col.trip_id], block);
+  }
+  return blocks;
 };
