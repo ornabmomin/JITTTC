@@ -21,6 +21,7 @@ import {
   STOP_NO_DATA,
 } from "./gtfs-rt.js";
 import { parseStaticGtfs, parseStopTimes } from "./gtfs-static.js";
+import { metres } from "./geo.js";
 
 const STOP_RADIUS_M = 60; // Google's stop position vs the TTC's
 // Stepping off one bus onto another on the same route that's waiting where
@@ -40,21 +41,16 @@ const CKAN_PACKAGE =
 // subway ride on "2" must not match the Line 2 shuttle.
 const SURFACE = new Set(["BUS", "TROLLEYBUS", "TRAM"]);
 
-const metres = (a, b) => {
-  const rad = Math.PI / 180;
-  const x =
-    (b.lng - a.lng) * rad * Math.cos(((a.lat + b.lat) / 2) * rad);
-  const y = (b.lat - a.lat) * rad;
-  return Math.hypot(x, y) * 6371000;
-};
 const point = (latLng) =>
   latLng && { lat: latLng.latitude, lng: latLng.longitude };
 
 // gtfs: from parseStaticGtfs. feed: from decodeTripUpdates.
-// -> { feedTimestampMs, options(ride, now) }
+// -> { feedTimestampMs, options(ride, now), following(tripId, ride) }
 export const createLiveIndex = (gtfs, feed) => {
   const tripsByRoute = new Map();
+  const tripById = new Map();
   for (const trip of feed.trips) {
+    tripById.set(trip.tripId, trip);
     if (trip.status === TRIP_CANCELED) continue;
     if (!tripsByRoute.has(trip.routeId)) tripsByRoute.set(trip.routeId, []);
     tripsByRoute.get(trip.routeId).push(trip);
@@ -211,8 +207,9 @@ export const createLiveIndex = (gtfs, feed) => {
       if (!b) continue;
       const o = onward(trip, b.i, b.departMs, toIds, ride.arriveMs - ride.departMs);
       const via = o?.ends && changeAtEnd(trip, o.ends, fromIds, toIds, routeIds);
-      if (o?.arriveMs != null) found.push({ departMs: b.departMs, arriveMs: o.arriveMs });
-      else if (via) found.push({ departMs: b.departMs, ...via });
+      const { tripId } = trip;
+      if (o?.arriveMs != null) found.push({ tripId, departMs: b.departMs, arriveMs: o.arriveMs });
+      else if (via) found.push({ tripId, departMs: b.departMs, ...via });
     }
     // Vehicles that haven't started their run aren't in the feed yet. If a
     // tracked vehicle is due at or after the scheduled one, everything before
@@ -220,7 +217,33 @@ export const createLiveIndex = (gtfs, feed) => {
     return found.some((o) => o.departMs >= ride.departMs) ? found : null;
   };
 
-  return { feedTimestampMs: feed.timestampMs, options };
+  // For a vehicle already on its way (the one you're on): when trip `tripId`
+  // reaches the ride's alighting stop.
+  // -> { arriveMs, change? } | { passed: true } (it has already been there)
+  //  | null (no longer tracked, or neither feed nor schedule can say)
+  const following = (tripId, ride) => {
+    const trip = tripById.get(tripId);
+    if (!trip || trip.status === TRIP_CANCELED || !trip.stops.length) return null;
+    const routeIds = routeIdsFor(ride.line);
+    const from = point(ride.from);
+    const to = point(ride.to);
+    if (!routeIds || !from || !to) return null;
+    const toIds = stopsNear(to);
+    const next = trip.stops[0];
+    const nextMs = next.arrivalMs ?? next.departureMs;
+    if (nextMs == null) return null;
+    if (toIds.has(next.stopId)) return { arriveMs: nextMs };
+    const sched = gtfs.trips?.get(tripId);
+    const k = sched ? sched.stops.indexOf(next.stopId) : -1;
+    if (k > 0 && sched.stops.slice(0, k).some((id) => toIds.has(id)))
+      return { passed: true };
+    const o = onward(trip, 0, nextMs, toIds, null);
+    if (o?.arriveMs != null) return { arriveMs: o.arriveMs };
+    if (o?.ends) return changeAtEnd(trip, o.ends, stopsNear(from), toIds, routeIds);
+    return null;
+  };
+
+  return { feedTimestampMs: feed.timestampMs, options, following };
 };
 
 const download = async (fetchFn, url, timeoutMs) => {
