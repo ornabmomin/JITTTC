@@ -31,6 +31,8 @@ import {
 } from "./gtfs-rt.js";
 import { parseStaticGtfs, parseStopTimes, parseTripBlocks } from "./gtfs-static.js";
 import { activeAlerts, parseAlerts } from "./alerts.js";
+import { createNtasSource } from "./ntas.js";
+import { isRailRide } from "./subway.js";
 import { metres } from "./geo.js";
 
 const STOP_RADIUS_M = 60; // Google's stop position vs the TTC's
@@ -276,7 +278,8 @@ export const createLiveIndex = (gtfs, feed, { vehicles = null, tracks = null } =
   // covered. `change` is set when the vehicle you board doesn't go all the
   // way and you continue on another one (see changeAtEnd).
   const options = (ride, now) => {
-    if (!SURFACE.has(ride.vehicle)) return null;
+    // Lines 5 and 6 may come as TRAM, but "5" and "6" here are shuttle buses.
+    if (!SURFACE.has(ride.vehicle) || isRailRide(ride)) return null;
     const routeIds = routeIdsFor(ride.line);
     const from = point(ride.from);
     const to = point(ride.to);
@@ -371,11 +374,27 @@ const findGtfsZip = async (fetchFn) => {
   return zip.url;
 };
 
+// One live view of both: subway rides go to the next-train times (`subway`,
+// from the source's subway()), everything else to the bus and streetcar
+// index (from snapshot()). Either may be null. -> the index's interface, or
+// null when there's neither.
+export const combineLive = (index, subway) =>
+  index || subway
+    ? {
+        options: (ride, now) =>
+          (isRailRide(ride) ? subway?.options(ride, now) : index?.options(ride, now)) ?? null,
+        following: index?.following,
+        aboard: index?.aboard,
+      }
+    : null;
+
 // Keeps the static schedule (daily), the predictions and vehicle positions
 // (every 20 s) and the service alerts (every minute) fresh. Failures are
 // logged and leave the last good data in place; with no usable predictions,
 // snapshot() returns null and plans use the schedule.
-export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}) => {
+// ntas: false turns off subway next-train times.
+export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a), ntas = true } = {}) => {
+  const subway = ntas ? createNtasSource({ fetch: fetchFn }) : null;
   let gtfs = null;
   let gtfsNextAt = 0;
   let gtfsLoading = null;
@@ -481,6 +500,11 @@ export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}
       }
       return index;
     },
+
+    // -> next-train times for the subway rides among `rides` ({ options },
+    // see ntas.js), or null when turned off. Never throws. Doesn't need the
+    // schedule.
+    subway: async (rides, now = Date.now()) => (subway ? subway.lookup(rides, now) : null),
 
     // -> the service alerts in effect, parsed (see alerts.js); [] when there
     // are none or they can't be had. Never throws. Doesn't need the schedule.

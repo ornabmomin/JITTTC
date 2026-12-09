@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node src/index.js",
     "test": "node test.js",
-    "check:live": "node scripts/check-live.js"
+    "check:live": "node scripts/check-live.js",
+    "update:ntas-stations": "node scripts/update-ntas-stations.js"
   }
 }

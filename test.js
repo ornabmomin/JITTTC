@@ -156,7 +156,8 @@ const { getBestCommuteOption, planCommute, chooseCommute } = await import("./src
 const { decodeTripUpdates, decodeVehiclePositions, decodeAlerts } = await import("./src/gtfs-rt.js");
 const { readZipEntries, parseCsv, parseStaticGtfs, parseStopTimes, parseTripBlocks } = await import("./src/gtfs-static.js");
 const { parseAlert, parseAlerts, alertsFor, applyAlerts, stationKey } = await import("./src/alerts.js");
-const { createLiveIndex, createLiveSource } = await import("./src/live.js");
+const { parsePlatform, createNtasSource } = await import("./src/ntas.js");
+const { createLiveIndex, createLiveSource, combineLive } = await import("./src/live.js");
 const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = await import("./src/server.js");
 
 const best = (main, { now = ms("07:30:00"), arrive = DEADLINE, locations } = {}) => {
@@ -1406,6 +1407,33 @@ describe("HTTP server", () => {
     assert.equal((await commute()).live, false);
   });
 
+  it("asks for next-train times on the planned routes, and applies service alerts, on every response", async () => {
+    server.close();
+    let asked = null;
+    let alerts = [];
+    const live = {
+      snapshot: async () => null,
+      alerts: async () => alerts,
+      subway: async (rides) => {
+        asked = rides.map((r) => r.line).sort();
+        return { options: (ride) => (ride.line === "2" ? [{ departMs: ms("08:37:00"), arriveMs: ms("08:52:00") }] : null) };
+      },
+    };
+    server = createServer({ live }).listen(0);
+    await once(server, "listening");
+    base = `http://localhost:${server.address().port}`;
+    mockGoogle([N, SUB]);
+
+    let r = await commute();
+    assert.deepEqual(asked, ["2", "29", "N"]);
+    assert.equal(r.route, "29 → 2");
+    assert.deepEqual([r.legs[1].departISO, r.legs[1].live], [isoAt("08:37:00"), true]);
+    alerts = [alertOf(SUB_CLOSED)];
+    r = await commute();
+    assert.equal(r.route, "N", "around the closure");
+    assert.equal(google.calls.length, 1);
+  });
+
   it("drops alternatives that have left from cached responses", async () => {
     // Best N leaves 08:12, alternative Z leaves 07:57.
     clock = ms("07:56:00");
@@ -1717,6 +1745,28 @@ describe("trip tracker", () => {
     const r = await poll(t, "08:11:00", fixAt(ON_A, "08:08:30"));
     assert.equal(r.etaISO, isoAt("08:27:00"), "T2, followed by its predictions");
     assert.deepEqual(r.legs.map((l) => [l.departISO, l.live]), [[isoAt("08:08:30"), true]]);
+  });
+
+  it("times a subway ride by the next trains, without adding an alert's delay", async () => {
+    const TRIP_S = route(PW(60, [O, B1]), PT("08:03:00", "08:20:00", "2", "Ossington Station", "Bloor-Yonge Station", [B1, [43.67, -79.4], B2], "SUBWAY"), PW(60, [B2, DEST]));
+    const trains = [{ departMs: ms("08:06:00"), arriveMs: ms("08:23:00") }, { departMs: ms("08:09:00"), arriveMs: ms("08:26:00") }];
+    const asked = [];
+    const live = {
+      snapshot: async () => null,
+      alerts: async () => [alertOf("Line 2 Bloor-Danforth: Delays of up to 10 minutes eastbound.")],
+      subway: async (rides) => {
+        asked.push(rides.map((r) => r.fromName));
+        return { options: (ride, now) => (ride.line === "2" ? trains.filter((o) => o.departMs >= now) : null) };
+      },
+    };
+    const t = tracker([TRIP_S], live);
+    let r = await start(t);
+    assert.deepEqual(asked, [["Ossington Station"]]);
+    assert.equal(r.etaISO, isoAt("08:24:00"), "the 08:06, plus the walk");
+    assert.deepEqual(r.legs.map((l) => [l.departISO, l.live, l.delayMin]), [[isoAt("08:06:00"), true, undefined]]);
+    // Still at the station after it left: the next one.
+    r = await poll(t, "08:07:00", fixAt({ lat: B1[0], lng: B1[1] }, "08:07:00"));
+    assert.equal(r.etaISO, isoAt("08:27:00"));
   });
 
   it("reports an empty plan as an error", async () => {
@@ -2141,5 +2191,188 @@ describe("live index: placing a fix on the bus you're on", () => {
   it("only places buses and streetcars, and only with positions to go on", () => {
     assert.equal(idx.aboard({ ...RIDE, vehicle: "SUBWAY" }, fix(43.71, "08:10:30")), null);
     assert.equal(createLiveIndex(GTFS, decodeTripUpdates(encodeFeed(trips))).aboard(RIDE, fix(43.71, "08:10:30")), null);
+  });
+});
+
+// =============================================================================
+// ---- Subway next-train times (NTAS) -------------------------------------------
+const platform = (line, direction, text, trains, code) => ({ line, direction, nextTrains: trains, directionText: text, stopCode: code });
+// The TTC's answers, by platform code.
+const NTAS_FIXTURE = {
+  // St George
+  13857: [platform("1", "1", "Southbound to Finch via Union", "2, 13, 15", "13857")],
+  13858: [platform("1", "0", "Northbound to Vaughan Metropolitan Centre", "4, 9, 9", "13858")],
+  13855: [platform("2", "1", "Westbound to Kipling", "5, 10, 15", "13855")],
+  13856: [platform("2", "0", "Eastbound to Kennedy", "1, 3, 6", "13856")],
+  // Union: both platforms say "Northbound"
+  13816: [platform("1", "1", "Northbound to Finch", "0, 3, 8", "13816")],
+  13815: [platform("1", "0", "Northbound to Vaughan Metropolitan Centre", "2, 3, 5", "13815")],
+  // Eglinton: a short turn on Line 1, and Line 5
+  13796: [platform("1", "1", "Northbound to Finch", "4", "13796")],
+  13795: [platform("1", "0", "Southbound to St Clair", "3", "13795")],
+  16074: [platform("5", "1", "Westbound to Mount Dennis", "1, 5", "16074")],
+  16073: [platform("5", "0", "Eastbound to Kennedy", "2, 7", "16073")],
+  // Dufferin
+  13766: [platform("2", "0", "Eastbound to Kennedy", "20, 27, 34", "13766")],
+  13765: [platform("2", "1", "Westbound to Kipling", "21", "13765")],
+};
+const STATION_LL = {
+  "St George": LL(43.6682, -79.3998), "Bloor-Yonge": LL(43.6711, -79.3858), Union: LL(43.6453, -79.3806),
+  Spadina: LL(43.6672, -79.4037), King: LL(43.6490, -79.3779), "St Andrew": LL(43.6476, -79.3848),
+  Eglinton: LL(43.7057, -79.3983), "Science Centre": LL(43.7187, -79.3389), Dufferin: LL(43.6601, -79.4357),
+};
+// A subway ride as summarizeRoute gives it, scheduled `dep` -> `arr`.
+const subRide = (line, from, to, dep = "08:10:00", arr = "08:20:00", vehicle = "SUBWAY") => ({
+  line, vehicle, fromName: `${from} Station`, toName: `${to} Station`,
+  from: STATION_LL[from], to: STATION_LL[to], departMs: ms(dep), arriveMs: ms(arr), walkBeforeMs: 0,
+});
+
+describe("parsePlatform", () => {
+  it("reads the line, the next trains, and where they're heading", () => {
+    assert.deepEqual(parsePlatform(NTAS_FIXTURE[13857]), [{ line: "1", minutes: [2, 13, 15], way: "south", toward: "finch" }]);
+    assert.deepEqual(parsePlatform([platform("5", "0", "Eastbound to Kennedy", "", "x")]), [{ line: "5", minutes: [], way: "east", toward: "kennedy" }]);
+  });
+
+  it("copes with answers it doesn't expect", () => {
+    assert.deepEqual(parsePlatform({ error: "x" }), []);
+    assert.deepEqual(parsePlatform([{ nextTrains: "soon, -1" }]), [{ line: "", minutes: [], way: null, toward: null }]);
+  });
+});
+
+describe("next-train times (NTAS)", () => {
+  let net;
+  const fakeFetch = async (url) => {
+    const code = url.split("/").pop();
+    net.calls.push(code);
+    const body = net.answers[code];
+    if (body === undefined) return { ok: false, status: 503, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => body };
+  };
+  const lookup = (rides) => createNtasSource({ fetch: fakeFetch }).lookup(rides, clock);
+
+  beforeEach((t) => {
+    t.mock.method(console, "warn", () => {});
+    clock = ms("08:10:00");
+    net = { calls: [], answers: { ...NTAS_FIXTURE } };
+  });
+  afterEach(() => (clock = null));
+
+  it("times a ride by the trains on the platform heading past where you get off", async () => {
+    const rides = [subRide("2", "St George", "Bloor-Yonge", "08:11:00", "08:14:00"), subRide("1", "St George", "Union"), subRide("1", "St George", "Spadina")];
+    const ntas = await lookup(rides);
+    assert.deepEqual(fmt(ntas.options(rides[0], clock)), ["08:11-08:14", "08:13-08:16", "08:16-08:19"]);
+    assert.deepEqual(fmt(ntas.options(rides[1], clock)), ["08:12-08:22", "08:23-08:33", "08:25-08:35"], "southbound, to Finch via Union");
+    assert.deepEqual(fmt(ntas.options(rides[2], clock)), ["08:14-08:24", "08:19-08:29"], "the same train listed twice counts once");
+    assert.deepEqual(net.calls.sort(), ["13855", "13856", "13857", "13858"]);
+  });
+
+  it("tells Union's two northbound platforms apart by where they go", async () => {
+    const rides = [subRide("1", "Union", "King", "08:10:00", "08:12:00"), subRide("1", "Union", "St Andrew", "08:10:00", "08:12:00")];
+    const ntas = await lookup(rides);
+    assert.deepEqual(fmt(ntas.options(rides[0], clock)), ["08:10-08:12", "08:13-08:15", "08:18-08:20"]);
+    assert.deepEqual(fmt(ntas.options(rides[1], clock)), ["08:12-08:14", "08:13-08:15", "08:15-08:17"]);
+  });
+
+  it("leaves out trains that turn back before your stop", async () => {
+    const ride = subRide("1", "Eglinton", "Union");
+    assert.equal((await lookup([ride])).options(ride, clock), null);
+  });
+
+  it("goes by compass on lines whose stations it can't put in order", async () => {
+    const ride = subRide("5", "Eglinton", "Science Centre", "08:12:00", "08:20:00", "TRAM");
+    assert.deepEqual(fmt((await lookup([ride])).options(ride, clock)), ["08:12-08:20", "08:17-08:25"]);
+  });
+
+  it("only vouches for a ride when a train is due at or after the scheduled one, and not for trains gone", async () => {
+    const ride = subRide("1", "Union", "King", "08:19:00", "08:21:00");
+    const ntas = await lookup([ride]);
+    assert.equal(ntas.options(ride, clock), null, "the last train known is 08:18");
+    const now = subRide("1", "Union", "King", "08:10:00", "08:12:00");
+    assert.deepEqual(fmt(ntas.options(now, clock + 15000)), ["08:13-08:15", "08:18-08:20"], "the 08:10 has left");
+  });
+
+  it("has nothing to say about buses, streetcars, stations it doesn't know, or old times", async () => {
+    const ride = subRide("2", "St George", "Bloor-Yonge", "08:11:00", "08:14:00");
+    const ntas = await lookup([ride]);
+    assert.equal(ntas.options({ ...ride, vehicle: "BUS" }, clock), null);
+    assert.equal(ntas.options({ ...ride, line: "505", vehicle: "TRAM" }, clock), null);
+    assert.equal(ntas.options({ ...ride, fromName: "Nowhere Station" }, clock), null);
+    assert.equal(ntas.options(ride, clock + 2 * 60000 + 1), null);
+  });
+
+  it("asks only about subway rides leaving within LIVE_HORIZON_MIN", async () => {
+    await lookup([
+      subRide("2", "St George", "Bloor-Yonge", "08:41:00", "08:44:00"),
+      { ...subRide("2", "St George", "Bloor-Yonge"), vehicle: "BUS" },
+      subRide("2", "Nowhere", "Bloor-Yonge"),
+    ]);
+    assert.deepEqual(net.calls, []);
+  });
+
+  it("asks about each platform at most every 20 seconds, and rides out failures on the last answer", async () => {
+    const ntas = createNtasSource({ fetch: fakeFetch });
+    const ride = subRide("1", "Union", "King", "08:10:00", "08:12:00");
+    await ntas.lookup([ride], clock);
+    await ntas.lookup([ride], clock);
+    assert.equal(net.calls.length, 2);
+    net.answers = {}; // NTAS down
+    clock += 20000;
+    const after = await ntas.lookup([ride], clock);
+    assert.equal(net.calls.length, 4);
+    assert.deepEqual(fmt(after.options(ride, clock)), ["08:13-08:15", "08:18-08:20"]);
+  });
+});
+
+describe("combineLive", () => {
+  const index = { options: () => [{ departMs: 1, arriveMs: 2 }], following: () => "f", aboard: () => "a" };
+  const subway = { options: () => [{ departMs: 3, arriveMs: 4 }] };
+
+  it("sends subway and light rail rides to the next-train times, the rest to the bus index", () => {
+    const live = combineLive(index, subway);
+    assert.equal(live.options({ line: "2", vehicle: "SUBWAY" })[0].departMs, 3);
+    assert.equal(live.options({ line: "5", vehicle: "TRAM" })[0].departMs, 3);
+    assert.equal(live.options({ line: "505", vehicle: "TRAM" })[0].departMs, 1);
+    assert.equal(live.options({ line: "5", vehicle: "BUS" })[0].departMs, 1, "a shuttle bus");
+    assert.equal(live.following, index.following);
+    assert.equal(combineLive(null, subway).options({ line: "63", vehicle: "BUS" }), null);
+    assert.equal(combineLive(null, null), null);
+  });
+
+  it("keeps Lines 5 and 6 off the shuttle buses numbered 5 and 6 in the bus schedule", () => {
+    const gtfs = { ...GTFS, routeIds: new Map([...GTFS.routeIds, ["5", new Set(["L1"])]]) };
+    assert.equal(liveIndex(FEED_TRIPS, gtfs).options({ ...RIDE, line: "5", vehicle: "TRAM" }, ms("08:10:00")), null);
+  });
+});
+
+describe("chooseCommute with next-train times", () => {
+  beforeEach((t) => {
+    t.mock.method(console, "warn", () => {});
+  });
+  afterEach(() => (clock = null));
+  const ntasLive = async (plan, now) => {
+    clock = now;
+    const fetchFn = async (url) => ({ ok: true, status: 200, json: async () => NTAS_FIXTURE[url.split("/").pop()] ?? [] });
+    return combineLive(null, await createNtasSource({ fetch: fetchFn }).lookup(plan.candidates.flatMap((c) => c.rides), now));
+  };
+
+  it("catches the latest train that still arrives in time", async () => {
+    mockGoogle([SUB]);
+    const p = await planCommute(DEADLINE, {}, ms("07:30:00"));
+    const now = ms("08:10:00");
+    const r = chooseCommute(p, { now, live: await ntasLive(p, now) });
+    // Trains at 08:30, 08:37, 08:44, each 15 min to Bloor-Yonge; must be there by 08:56.
+    assert.deepEqual(r.legs.map((l) => [l.line, l.departISO, l.live]), [["29", at("08:20:00"), false], ["2", isoAt("08:37:00"), true]]);
+    assert.equal(r.arriveAtISO, isoAt("08:53:00"));
+    assert.equal(r.leaveAtISO, isoAt("08:17:00"));
+  });
+
+  it("doesn't add an alert's delay to a ride the next trains cover", async () => {
+    mockGoogle([SUB]);
+    const p = await planCommute(DEADLINE, {}, ms("07:30:00"));
+    const now = ms("08:10:00");
+    const r = chooseCommute(p, { now, live: await ntasLive(p, now), alerts: [alertOf(SUB_DELAY)] });
+    assert.equal(r.leaveAtISO, isoAt("08:17:00"), "not moved earlier");
+    assert.equal(r.legs[1].delayMin, undefined);
+    assert.deepEqual(r.alerts.map((a) => a.effect), ["delay"], "still reported");
   });
 });

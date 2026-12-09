@@ -25,6 +25,11 @@ export const TTC_VEHICLES_URL =
   process.env.TTC_VEHICLES_URL || "https://bustime.ttc.ca/gtfsrt/vehicles";
 export const TTC_ALERTS_URL =
   process.env.TTC_ALERTS_URL || "https://bustime.ttc.ca/gtfsrt/alerts";
+// Subway next-train times from the TTC's NTAS service (undocumented; the TTC
+// website uses it). NTAS=0 turns it off.
+export const NTAS = process.env.NTAS !== "0";
+export const NTAS_URL =
+  process.env.NTAS_URL || "https://ntas.ttc.ca/api/ntas/get-next-train-time/";
 // Subway delay assumed when a service alert reports delays without saying
 // how long.
 export const ALERT_DELAY_MIN = num("ALERT_DELAY_MIN", 5);

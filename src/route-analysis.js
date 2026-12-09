@@ -66,6 +66,8 @@ export const summarizeRoute = (steps) => {
       vehicle,
       from: sd.departureStop?.location?.latLng,
       to: sd.arrivalStop?.location?.latLng,
+      fromName: sd.departureStop?.name,
+      toName: sd.arrivalStop?.name,
       departMs: toMs(sd.departureTime),
       arriveMs: toMs(sd.arrivalTime),
       walkBeforeMs: walk,

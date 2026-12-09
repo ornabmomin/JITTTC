@@ -17,10 +17,16 @@
 // from the TTC's vehicle positions, when one was; otherwise to the one due
 // there then by its predictions.
 //
+// The subway's next-train times (see ntas.js) say which train you'd catch
+// until you board; after that the ride is assumed to take as long as
+// scheduled.
+//
 // Service alerts about the rides still ahead are reported and announced, and
-// a subway delay is added to the ride (see alerts.js).
+// a subway delay is added to a ride the next-train times don't cover (see
+// alerts.js).
 import { ANNOUNCE_SHIFT_MIN, ANNOUNCE_SOON_MIN } from "./config.js";
 import { alertsFor } from "./alerts.js";
+import { combineLive } from "./live.js";
 import { fmtTime } from "./commute.js";
 import { decodePolyline, metres, pathLength, project } from "./geo.js";
 import { iso, summarizeRoute, walkMs } from "./route-analysis.js";
@@ -102,22 +108,29 @@ const buildCandidates = (routes, startMs) => {
 
 // ---- Vehicles ----------------------------------------------------------------
 
-// Records the vehicles now predicted at ride segment s's boarding stop.
+// Records the vehicles now predicted at ride segment s's boarding stop: in
+// s.seen, those that can be followed by trip id (buses and streetcars); in
+// s.trains, the rest (subway trains, which can't).
 const track = (s, readyAt, now, index) => {
+  s.trains = [];
   if (!index) return;
   const dur = s.ride.arriveMs - s.ride.departMs;
   const opts = index.options({ ...s.ride, departMs: readyAt, arriveMs: readyAt + dur }, now);
   if (!opts) return;
   // Fresh predictions replace those for vehicles that haven't left yet.
   for (const [id, v] of s.seen) if (v.departMs >= now) s.seen.delete(id);
-  for (const o of opts) if (o.tripId) s.seen.set(o.tripId, { ...o, live: true });
+  for (const o of opts) {
+    if (o.tripId) s.seen.set(o.tripId, { ...o, live: true });
+    else s.trains.push({ ...o, live: true });
+  }
 };
 
 // When vehicle v gets to the end of ride segment s. Once it has left the
-// boarding stop, its own predictions take over. An untracked one (the
-// subway) is held up by any delay the alerts report.
+// boarding stop, its own predictions take over. A scheduled one is held up
+// by any delay the alerts report; a train from the next-train times
+// already shows it.
 const arrival = (s, v, now, index) => {
-  if (!v.tripId) return v.arriveMs + (s.delayMs ?? 0);
+  if (!v.tripId) return v.arriveMs + (v.live ? 0 : (s.delayMs ?? 0));
   if (v.departMs < now && index?.following) {
     const f = index.following(v.tripId, s.ride);
     if (f?.passed) v.arriveMs = Math.min(v.arriveMs, now);
@@ -136,6 +149,8 @@ const catchVehicle = (s, readyAt, now, index) => {
   for (const v of s.seen.values())
     if (v.departMs >= readyAt && (!pick || v.departMs < pick.departMs)) pick = v;
   if (pick) return pick;
+  const train = s.trains?.find((v) => v.departMs >= readyAt);
+  if (train) return train;
   // Not tracked (the subway, or too far ahead): Google's scheduled vehicle
   // if you're in time for it, otherwise one as soon as you get there.
   const { departMs, arriveMs } = s.ride;
@@ -264,7 +279,7 @@ const rideLegs = (c, sim) =>
         ...(v.change && { change: { at: v.change.stop, departISO: iso(v.change.departMs) } }),
         ...(v.occupancy && { occupancy: v.occupancy }),
         ...(s.alerts?.length && { alerts: s.alerts }),
-        ...(!v.tripId && s.delayMs && { delayMin: Math.round(s.delayMs / MIN_MS) }),
+        ...(!v.live && s.delayMs && { delayMin: Math.round(s.delayMs / MIN_MS) }),
       };
     });
 
@@ -331,6 +346,15 @@ export const createTripTracker = ({ plan, live = null }) => {
   const snapshot = async (now) => {
     try {
       return live ? await live.snapshot(now) : null;
+    } catch {
+      return null;
+    }
+  };
+  // Next-train times for the subway rides on the routes still possible.
+  const subwayNow = async (trip, now) => {
+    try {
+      const rides = trip.candidates.filter((c) => c.alive).flatMap((c) => c.segs.filter((s) => s.ride).map((s) => s.ride));
+      return (await live?.subway?.(rides, now)) ?? null;
     } catch {
       return null;
     }
@@ -506,9 +530,9 @@ export const createTripTracker = ({ plan, live = null }) => {
           alertsSaid: new Set(),
         };
         trips.set(id, trip);
-        const [index, alerts] = await Promise.all([snapshot(now), alertsNow(now)]);
+        const [index, alerts, subway] = await Promise.all([snapshot(now), alertsNow(now), subwayNow(trip, now)]);
         noteAlerts(trip, alerts);
-        return report(trip, now, index);
+        return report(trip, now, combineLive(index, subway));
       }),
 
     // fix: { lat, lng, accuracyM, atMs } or null -> the trip's progress.
@@ -519,7 +543,8 @@ export const createTripTracker = ({ plan, live = null }) => {
           trips.delete(id);
           return { ok: true, active: false };
         }
-        const [index, alerts] = await Promise.all([snapshot(now), alertsNow(now)]);
+        const [bus, alerts, subway] = await Promise.all([snapshot(now), alertsNow(now), subwayNow(trip, now)]);
+        const index = combineLive(bus, subway);
         if (
           fix &&
           trip.arrivedMs == null &&

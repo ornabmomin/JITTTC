@@ -2,6 +2,7 @@ import http from "node:http";
 import { planCommute, chooseCommute } from "./commute.js";
 import { requireApiKey, resolveTripConfig } from "./config.js";
 import { fetchTransitRoutes } from "./google.js";
+import { combineLive } from "./live.js";
 import { createTripTracker } from "./trip.js";
 
 export const CACHE_TTL_MS = 3 * 60 * 1000;
@@ -39,8 +40,12 @@ const send = (res, status, body) => {
 const choose = async (plan, live, now) => {
   if (live && plan.ok) {
     try {
-      const [index, alerts] = await Promise.all([live.snapshot(now), live.alerts?.(now)]);
-      return chooseCommute(plan, { now, live: index, alerts });
+      const [index, alerts, subway] = await Promise.all([
+        live.snapshot(now),
+        live.alerts?.(now),
+        live.subway?.(plan.candidates.flatMap((c) => c.rides), now),
+      ]);
+      return chooseCommute(plan, { now, live: combineLive(index, subway), alerts });
     } catch (err) {
       console.warn("Live re-timing failed, using the schedule:", err);
     }

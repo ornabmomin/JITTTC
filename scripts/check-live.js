@@ -9,7 +9,10 @@
 //   3. reports the next live 63s from Ossington & Queen to Ossington Station,
 //   4. confirms vehicle positions are on the predicted trips, and counts the
 //      ghosts (trips predicted partway along with no bus),
-//   5. lists the service alerts that concern a line or route, as read.
+//   5. lists the service alerts that concern a line or route, as read,
+//   6. checks the subway next-train times (NTAS): every station in order on
+//      Lines 1, 2 and 4 has platform codes, and sample rides get times from
+//      the right platform.
 // Exits non-zero if live matching looks broken.
 import { readFileSync } from "node:fs";
 import {
@@ -22,6 +25,9 @@ import {
 import { decodeTripUpdates, decodeVehiclePositions, decodeAlerts } from "../src/gtfs-rt.js";
 import { createLiveIndex } from "../src/live.js";
 import { activeAlerts, parseAlerts } from "../src/alerts.js";
+import { createNtasSource } from "../src/ntas.js";
+import NTAS_STATIONS from "../src/ntas-stations.js";
+import { LINES } from "../src/subway.js";
 import {
   TTC_TRIP_UPDATES_URL,
   TTC_VEHICLES_URL,
@@ -187,6 +193,37 @@ for (const a of alerts) {
   const subject = a.lines.length ? `Line ${a.lines.join("/")}` : a.routes.join("/");
   console.log(`   ${subject}: ${a.effect}${a.ways.size ? ` ${[...a.ways].join("/")}bound` : ""}${where}${a.delayMs ? `, ${a.delayMs / 60000} min` : ""}`);
 }
+
+// 6. Subway next-train times.
+const unlisted = Object.values(LINES).flatMap((l) => l.stations).filter((s) => !NTAS_STATIONS[s]);
+console.log(`\n6. next-train times: ${Object.keys(NTAS_STATIONS).length} stations with platform codes`);
+if (unlisted.length) {
+  console.log(`   FAIL: no platform codes for ${[...new Set(unlisted)].join(", ")} (npm run update:ntas-stations)`);
+  ok = false;
+}
+const at = Date.now();
+const sub = (line, from, to, vehicle = "SUBWAY", ll = []) => ({
+  line, vehicle, fromName: `${from} Station`, toName: `${to} Station`, from: ll[0], to: ll[1],
+  departMs: at, arriveMs: at + 10 * 60000, walkBeforeMs: 0,
+});
+const samples = [
+  sub("1", "Union", "King"),
+  sub("1", "Union", "St Andrew"),
+  sub("1", "St George", "Union"),
+  sub("2", "St George", "Bloor-Yonge"),
+  sub("2", "Bloor-Yonge", "St George"),
+  sub("4", "Sheppard-Yonge", "Don Mills"),
+  sub("5", "Eglinton", "Science Centre", "TRAM", [{ latitude: 43.7057, longitude: -79.3983 }, { latitude: 43.7187, longitude: -79.3389 }]),
+];
+const ntas = await createNtasSource().lookup(samples, at);
+let timed = 0;
+for (const r of samples) {
+  const opts = ntas.options(r, at);
+  if (opts) timed++;
+  const when = opts ? opts.map((o) => Math.round((o.departMs - at) / 60000)).join(", ") + " min" : "no times";
+  console.log(`   Line ${r.line} ${r.fromName} -> ${r.toName}: ${when}`);
+}
+if (!timed) console.log("   no times for any sample (normal late at night; otherwise NTAS may have changed)");
 
 console.log(ok ? "\nlive matching OK" : "\nlive matching BROKEN");
 process.exit(ok ? 0 : 1);

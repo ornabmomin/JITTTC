@@ -1,8 +1,8 @@
 import { createServer } from "./server.js";
 import { createLiveSource } from "./live.js";
-import { TTC_LIVE } from "./config.js";
+import { NTAS, TTC_LIVE } from "./config.js";
 
-const live = TTC_LIVE ? createLiveSource() : null;
+const live = TTC_LIVE ? createLiveSource({ ntas: NTAS }) : null;
 live?.warm();
 
 const port = process.env.PORT || 3000;

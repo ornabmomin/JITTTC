@@ -15,66 +15,13 @@
 // detour is.
 import { ALERT_DELAY_MIN } from "./config.js";
 import { iso, timed } from "./route-analysis.js";
+import { LINES, OPPOSITE, compass, lineNumber, point, stationKey } from "./subway.js";
+
+export { stationKey };
 
 const MIN_MS = 60000;
-const RAD = Math.PI / 180;
 const BUS = new Set(["BUS", "TROLLEYBUS"]);
 const SURFACE = new Set(["BUS", "TROLLEYBUS", "TRAM"]);
-// Toronto's street grid, and so the TTC's "northbound", is turned about 16°
-// anticlockwise from true north.
-const GRID_TILT_DEG = 16;
-const OPPOSITE = { north: "south", south: "north", east: "west", west: "east" };
-
-// ---- Stations ----------------------------------------------------------------
-
-// "St. George Station", "Bloor-Yonge", "Queen's Park" -> "st george",
-// "bloor yonge", "queens park"; old or short names to the current one.
-const ALIASES = {
-  vmc: "vaughan metropolitan centre",
-  "407": "highway 407",
-  downsview: "sheppard west",
-  "eglinton west": "cedarvale",
-  dundas: "tmu",
-  "toronto metropolitan university": "tmu",
-  bloor: "bloor yonge",
-  yonge: "bloor yonge",
-  sheppard: "sheppard yonge",
-  main: "main street",
-};
-export const stationKey = (name) => {
-  let s = String(name ?? "").toLowerCase().replace(/\(.*?\)/g, " ");
-  const end = s.search(/\bstations?\b/);
-  if (end > 0) s = s.slice(0, end);
-  s = s.replace(/[.'’]/g, "").replace(/[-–/]/g, " ").replace(/\s+/g, " ").trim();
-  return ALIASES[s] ?? s;
-};
-
-// Stations in order, for telling whether an alert's stretch of line is the
-// one you ride, and which way is which. `way(i)` is the direction from
-// station i to i + 1. Lines not listed are judged by name and compass alone.
-const LINE_1 = [
-  "vaughan metropolitan centre", "highway 407", "pioneer village", "york university",
-  "finch west", "downsview park", "sheppard west", "wilson", "yorkdale", "lawrence west",
-  "glencairn", "cedarvale", "st clair west", "dupont", "spadina", "st george", "museum",
-  "queens park", "st patrick", "osgoode", "st andrew", "union", "king", "queen", "tmu",
-  "college", "wellesley", "bloor yonge", "rosedale", "summerhill", "st clair", "davisville",
-  "eglinton", "lawrence", "york mills", "sheppard yonge", "north york centre", "finch",
-];
-const UNION = LINE_1.indexOf("union");
-const LINES = {
-  1: { stations: LINE_1, way: (i) => (i < UNION ? "south" : "north") },
-  2: {
-    stations: [
-      "kipling", "islington", "royal york", "old mill", "jane", "runnymede", "high park",
-      "keele", "dundas west", "lansdowne", "dufferin", "ossington", "christie", "bathurst",
-      "spadina", "st george", "bay", "bloor yonge", "sherbourne", "castle frank", "broadview",
-      "chester", "pape", "donlands", "greenwood", "coxwell", "woodbine", "main street",
-      "victoria park", "warden", "kennedy",
-    ],
-    way: () => "east",
-  },
-  4: { stations: ["sheppard yonge", "bayview", "bessarion", "leslie", "don mills"], way: () => "east" },
-};
 
 // ---- Reading an alert ----------------------------------------------------------
 
@@ -138,17 +85,6 @@ const isActive = (a, now) =>
 export const activeAlerts = (alerts, now) => (alerts ?? []).filter((a) => isActive(a, now));
 
 // ---- Which rides an alert is about ---------------------------------------------
-
-const lineNumber = (line) => /\d+/.exec(String(line ?? ""))?.[0];
-
-const point = (latLng) => latLng && { lat: latLng.latitude, lng: latLng.longitude };
-
-// The grid direction from a to b.
-const compass = (a, b) => {
-  const x = (b.lng - a.lng) * Math.cos(a.lat * RAD);
-  const deg = (((Math.atan2(x, b.lat - a.lat) / RAD + GRID_TILT_DEG) % 360) + 360) % 360;
-  return deg < 45 || deg >= 315 ? "north" : deg < 135 ? "east" : deg < 225 ? "south" : "west";
-};
 
 // A ride on a subway line -> { from, to, lo, hi, ways }: station keys, the
 // stretch it covers as indices into the line's stations (null when the line
@@ -226,9 +162,14 @@ export const alertsFor = (alerts, leg, ride) => {
 // leg's alerts attached, delayed subway rides taking that much longer (and
 // every ride before them moved earlier to match), and `disrupted` set when a
 // closure is on a stretch you ride. Unchanged when no alert concerns it.
-export const applyAlerts = (route, alerts) => {
+// `isLive(ride)` says a ride has live times, which already show any delay,
+// so none is added to it.
+export const applyAlerts = (route, alerts, isLive = () => false) => {
   if (!alerts?.length) return route;
-  const found = route.rides.map((ride, k) => alertsFor(alerts, route.legs[k], ride));
+  const found = route.rides.map((ride, k) => {
+    const f = alertsFor(alerts, route.legs[k], ride);
+    return f.delayMs && isLive(ride) ? { ...f, delayMs: 0 } : f;
+  });
   if (!found.some((f) => f.alerts.length)) return route;
   const legs = route.legs.map((l) => ({ ...l }));
   const rides = route.rides.map((r) => ({ ...r }));

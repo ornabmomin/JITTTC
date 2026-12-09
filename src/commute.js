@@ -192,9 +192,11 @@ export const chooseCommute = (plan, { now = Date.now(), live = null, alerts = nu
   const meetsBuffer = (s) => s.arriveWorkMs <= plan.bufferedMs;
 
   // Before re-timing: a delayed subway ride moves the rides before it
-  // earlier, and live re-timing then finds vehicles for those.
+  // earlier, and live re-timing then finds vehicles for those. A ride with
+  // live times (the subway's next trains) already shows the delay.
+  const isLive = (ride) => !!live?.options(ride, now);
   let routes = alerts?.length
-    ? plan.candidates.map((s) => applyAlerts(s, alerts))
+    ? plan.candidates.map((s) => applyAlerts(s, alerts, isLive))
     : plan.candidates;
   if (live) {
     // Keep each route at least as punctual as planned: one that met the
