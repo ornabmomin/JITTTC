@@ -39,7 +39,8 @@ const send = (res, status, body) => {
 const choose = async (plan, live, now) => {
   if (live && plan.ok) {
     try {
-      return chooseCommute(plan, { now, live: await live.snapshot(now) });
+      const [index, alerts] = await Promise.all([live.snapshot(now), live.alerts?.(now)]);
+      return chooseCommute(plan, { now, live: index, alerts });
     } catch (err) {
       console.warn("Live re-timing failed, using the schedule:", err);
     }

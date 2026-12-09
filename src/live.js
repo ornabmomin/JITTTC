@@ -12,15 +12,18 @@
 import {
   LIVE_HORIZON_MIN,
   TTC_TRIP_UPDATES_URL,
+  TTC_ALERTS_URL,
   TTC_GTFS_URL,
 } from "./config.js";
 import {
   decodeTripUpdates,
+  decodeAlerts,
   TRIP_CANCELED,
   STOP_SKIPPED,
   STOP_NO_DATA,
 } from "./gtfs-rt.js";
 import { parseStaticGtfs, parseStopTimes } from "./gtfs-static.js";
+import { activeAlerts, parseAlerts } from "./alerts.js";
 import { metres } from "./geo.js";
 
 const STOP_RADIUS_M = 60; // Google's stop position vs the TTC's
@@ -31,6 +34,8 @@ const CHANGE_MIN = 2;
 const FEED_REFRESH_MS = 20 * 1000;
 const FEED_MAX_AGE_MS = 3 * 60 * 1000; // older predictions aren't live
 const FEED_TIMEOUT_MS = 4000;
+const ALERTS_REFRESH_MS = 60 * 1000;
+const ALERTS_MAX_AGE_MS = 10 * 60 * 1000;
 const GTFS_REFRESH_MS = 24 * 60 * 60 * 1000;
 const GTFS_RETRY_MS = 10 * 60 * 1000;
 const GTFS_TIMEOUT_MS = 120 * 1000;
@@ -262,9 +267,10 @@ const findGtfsZip = async (fetchFn) => {
   return zip.url;
 };
 
-// Keeps the static schedule (daily) and the predictions feed (every 20 s)
-// fresh. Failures are logged and leave the last good data in place; with no
-// usable data, snapshot() returns null and plans use the schedule.
+// Keeps the static schedule (daily), the predictions feed (every 20 s) and
+// the service alerts (every minute) fresh. Failures are logged and leave the
+// last good data in place; with no usable predictions, snapshot() returns
+// null and plans use the schedule.
 export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}) => {
   let gtfs = null;
   let gtfsNextAt = 0;
@@ -273,6 +279,9 @@ export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}
   let feedNextAt = 0;
   let feedLoading = null;
   let index = null;
+  let alerts = null; // { list, receivedMs }
+  let alertsNextAt = 0;
+  let alertsLoading = null;
 
   const loadGtfs = () =>
     (gtfsLoading ??= (async () => {
@@ -308,6 +317,19 @@ export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}
       }
     })());
 
+  const loadAlerts = () =>
+    (alertsLoading ??= (async () => {
+      alertsNextAt = Date.now() + ALERTS_REFRESH_MS;
+      try {
+        const buf = await download(fetchFn, TTC_ALERTS_URL, FEED_TIMEOUT_MS);
+        alerts = { list: parseAlerts(decodeAlerts(buf)), receivedMs: Date.now() };
+      } catch (err) {
+        console.warn("TTC service alerts unavailable:", err.message);
+      } finally {
+        alertsLoading = null;
+      }
+    })());
+
   return {
     // Starts the schedule download (~65 MB) ahead of the first request.
     warm: () => loadGtfs(),
@@ -322,6 +344,14 @@ export const createLiveSource = ({ fetch: fetchFn = (...a) => fetch(...a) } = {}
       const asOf = feed.timestampMs ?? feed.receivedMs;
       if (now - asOf > FEED_MAX_AGE_MS) return null;
       return (index ??= createLiveIndex(gtfs, feed));
+    },
+
+    // -> the service alerts in effect, parsed (see alerts.js); [] when there
+    // are none or they can't be had. Never throws. Doesn't need the schedule.
+    alerts: async (now = Date.now()) => {
+      if (now >= alertsNextAt) await loadAlerts();
+      if (!alerts || now - alerts.receivedMs > ALERTS_MAX_AGE_MS) return [];
+      return activeAlerts(alerts.list, now);
     },
   };
 };

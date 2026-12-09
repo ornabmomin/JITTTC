@@ -6,7 +6,8 @@
 //   2. runs a sample of rides on vehicles in the feed through live matching,
 //      each to the trip's last stop (which the feed never lists) and named
 //      with a branch letter, as Google names lines ("63X"),
-//   3. reports the next live 63s from Ossington & Queen to Ossington Station.
+//   3. reports the next live 63s from Ossington & Queen to Ossington Station,
+//   4. lists the service alerts that concern a line or route, as read.
 // Exits non-zero if live matching looks broken.
 import { readFileSync } from "node:fs";
 import {
@@ -15,9 +16,14 @@ import {
   readZipEntries,
   parseCsv,
 } from "../src/gtfs-static.js";
-import { decodeTripUpdates } from "../src/gtfs-rt.js";
+import { decodeTripUpdates, decodeAlerts } from "../src/gtfs-rt.js";
 import { createLiveIndex } from "../src/live.js";
-import { TTC_TRIP_UPDATES_URL, TTC_GTFS_URL } from "../src/config.js";
+import { activeAlerts, parseAlerts } from "../src/alerts.js";
+import {
+  TTC_TRIP_UPDATES_URL,
+  TTC_ALERTS_URL,
+  TTC_GTFS_URL,
+} from "../src/config.js";
 
 const CKAN =
   "https://ckan0.cf.opendata.inter.prod-toronto.ca/api/3/action/package_show?id=surface-routes-and-schedules-for-bustime";
@@ -144,6 +150,16 @@ if (from && to) {
       console.log(`   board ${hhmm(o.departMs)}, arrive ${hhmm(o.arriveMs)}`);
   } else console.log("   no live 63s right now (normal late at night)");
 } else console.log("   stops not found in this schedule");
+
+// 4. Service alerts, as read.
+const raw = decodeAlerts(await get(TTC_ALERTS_URL));
+const alerts = activeAlerts(parseAlerts(raw), Date.now());
+console.log(`\n4. service alerts: ${raw.alerts.length}, ${alerts.length} about a line or route`);
+for (const a of alerts) {
+  const where = a.span ? ` ${a.span.join(" to ")}` : a.at.length ? ` at ${a.at.join(", ")}` : "";
+  const subject = a.lines.length ? `Line ${a.lines.join("/")}` : a.routes.join("/");
+  console.log(`   ${subject}: ${a.effect}${a.ways.size ? ` ${[...a.ways].join("/")}bound` : ""}${where}${a.delayMs ? `, ${a.delayMs / 60000} min` : ""}`);
+}
 
 console.log(ok ? "\nlive matching OK" : "\nlive matching BROKEN");
 process.exit(ok ? 0 : 1);

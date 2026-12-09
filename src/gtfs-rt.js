@@ -1,4 +1,5 @@
-// Decodes the parts of a GTFS-Realtime TripUpdates feed this service uses.
+// Decodes the parts of the GTFS-Realtime TripUpdates and Alerts feeds this
+// service uses.
 // The protobuf wire format is simple and these fields have been stable since
 // GTFS-RT 1.0, so this avoids a protobuf toolchain dependency.
 // Spec: https://gtfs.org/documentation/realtime/proto/
@@ -93,25 +94,82 @@ const tripUpdate = (buf, range) => {
   return t;
 };
 
-// -> { timestampMs, trips: [{ tripId, routeId, status, stops: [{ stopId,
-//      arrivalMs, departureMs, status }] }] }   (times are null if absent)
-export const decodeTripUpdates = (buf) => {
+// Calls fn(range, entityId) with field `kind` of each entity that isn't
+// deleted (3: TripUpdate, 5: Alert). -> the feed header's
+// timestamp (ms), or null.
+const eachEntity = (buf, kind, fn) => {
   let timestampMs = null;
-  const trips = [];
   eachField(buf, 0, buf.length, (f, v) => {
     if (f === 1) {
       eachField(buf, ...v, (hf, hv) => {
         if (hf === 3) timestampMs = hv * 1000;
       });
     } else if (f === 2) {
+      let id = null;
       let deleted = false;
-      let trip = null;
+      let body = null;
       eachField(buf, ...v, (ef, ev) => {
-        if (ef === 2) deleted = ev === 1;
-        else if (ef === 3) trip = tripUpdate(buf, ev);
+        if (ef === 1) id = str(buf, ev);
+        else if (ef === 2) deleted = ev === 1;
+        else if (ef === kind) body = ev;
       });
-      if (trip && !deleted) trips.push(trip);
+      if (body && !deleted) fn(body, id);
     }
   });
+  return timestampMs;
+};
+
+// -> { timestampMs, trips: [{ tripId, routeId, status, stops: [{ stopId,
+//      arrivalMs, departureMs, status }] }] }   (times are null if absent)
+export const decodeTripUpdates = (buf) => {
+  const trips = [];
+  const timestampMs = eachEntity(buf, 3, (range) => trips.push(tripUpdate(buf, range)));
   return { timestampMs, trips };
+};
+
+// TranslatedString -> its English text, else its first.
+const translated = (buf, range) => {
+  let first = null;
+  let en = null;
+  eachField(buf, ...range, (f, v) => {
+    if (f !== 1) return;
+    let text = null;
+    let lang = "";
+    eachField(buf, ...v, (tf, tv) => {
+      if (tf === 1) text = str(buf, tv);
+      else if (tf === 2) lang = str(buf, tv);
+    });
+    first ??= text;
+    if (/^en\b/i.test(lang)) en ??= text;
+  });
+  return en ?? first;
+};
+
+const alert = (buf, id, range) => {
+  const a = { id, periods: [], routeIds: [], stopIds: [], header: null, description: null };
+  eachField(buf, ...range, (f, v) => {
+    if (f === 1) {
+      const p = { startMs: null, endMs: null };
+      eachField(buf, ...v, (pf, pv) => {
+        if (pf === 1) p.startMs = pv * 1000;
+        else if (pf === 2) p.endMs = pv * 1000;
+      });
+      a.periods.push(p);
+    } else if (f === 5) {
+      eachField(buf, ...v, (sf, sv) => {
+        if (sf === 2) a.routeIds.push(str(buf, sv));
+        else if (sf === 5) a.stopIds.push(str(buf, sv));
+      });
+    } else if (f === 10) a.header = translated(buf, v);
+    else if (f === 11) a.description = translated(buf, v);
+  });
+  return a;
+};
+
+// -> { timestampMs, alerts: [{ id, periods: [{ startMs, endMs }], routeIds,
+//      stopIds, header, description }] }
+export const decodeAlerts = (buf) => {
+  const alerts = [];
+  const timestampMs = eachEntity(buf, 5, (range, id) => alerts.push(alert(buf, id, range)));
+  return { timestampMs, alerts };
 };

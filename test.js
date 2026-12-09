@@ -153,8 +153,9 @@ globalThis.fetch = async (url, opts) => {
 const { parseWaypoint } = await import("./src/config.js");
 const { getTightestTransfer, summarizeRoute, pickBestPrefix, pickBestSuffix, retimeRoute } = await import("./src/route-analysis.js");
 const { getBestCommuteOption, planCommute, chooseCommute } = await import("./src/commute.js");
-const { decodeTripUpdates } = await import("./src/gtfs-rt.js");
+const { decodeTripUpdates, decodeAlerts } = await import("./src/gtfs-rt.js");
 const { readZipEntries, parseCsv, parseStaticGtfs, parseStopTimes } = await import("./src/gtfs-static.js");
+const { parseAlert, parseAlerts, alertsFor, applyAlerts, stationKey } = await import("./src/alerts.js");
 const { createLiveIndex, createLiveSource } = await import("./src/live.js");
 const { createServer, CACHE_TTL_MS, ERROR_CACHE_TTL_MS } = await import("./src/server.js");
 
@@ -678,6 +679,27 @@ const pbBytes = (field, x) => {
 };
 const pbFixed32 = (field) => [...varint(field * 8 + 5), 1, 2, 3, 4];
 const sec = (hms) => ms(hms) / 1000;
+const pbHeader = (timestamp) => pbBytes(1, [...pbBytes(1, "2.0"), ...pbInt(3, sec(timestamp))]);
+const translatedString = (pairs) => pairs.flatMap(([text, lang]) => pbBytes(1, [...pbBytes(1, text), ...(lang ? pbBytes(2, lang) : [])]));
+// alerts: [{ id, text, header?, routes?, stops?, periods?: [[start?, end?]], fr? }]
+const encodeAlerts = (alerts, timestamp = "08:10:00") =>
+  Buffer.from([
+    ...pbHeader(timestamp),
+    ...alerts.flatMap((a) =>
+      pbBytes(2, [
+        ...pbBytes(1, a.id),
+        ...pbBytes(5, [
+          ...(a.periods ?? []).flatMap(([st, en]) => pbBytes(1, [...(st ? pbInt(1, sec(st)) : []), ...(en ? pbInt(2, sec(en)) : [])])),
+          ...(a.routes ?? []).flatMap((r) => pbBytes(5, [...pbBytes(1, "1"), ...pbBytes(2, r)])),
+          ...(a.stops ?? []).flatMap((st) => pbBytes(5, pbBytes(5, st))),
+          ...pbInt(6, 1),
+          ...pbInt(7, 8),
+          ...pbBytes(10, translatedString([[a.header ?? a.text.slice(0, 32), "en"]])),
+          ...pbBytes(11, translatedString([...(a.fr ? [[a.fr, "fr"]] : []), [a.text, "en"]])),
+        ]),
+      ]),
+    ),
+  ]);
 // trips: [{ routeId, tripId?, status?, deleted?, stops: [{ stopId, arr?, dep?, status? }] }], times as "HH:MM:SS"
 const encodeFeed = (trips, timestamp = "08:10:00") =>
   Buffer.from([
@@ -1091,7 +1113,7 @@ describe("createLiveSource", () => {
     const buf = Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value));
     return { ok: true, status: 200, arrayBuffer: async () => buf };
   };
-  const feedCalls = () => net.calls.filter((u) => u.includes("gtfsrt")).length;
+  const feedCalls = () => net.calls.filter((u) => u.includes("gtfsrt/trips")).length;
 
   beforeEach((t) => {
     t.mock.method(console, "log", () => {});
@@ -1103,6 +1125,11 @@ describe("createLiveSource", () => {
         [CKAN, { result: { resources: [{ format: "CSV", url: "x" }, { format: "ZIP", url: "https://example.test/gtfs.zip" }] } }],
         [/gtfs\.zip/, makeZip(GTFS_FILES)],
         [/gtfsrt\/trips/, () => encodeFeed(FEED_TRIPS, new Date(clock).toISOString().slice(11, 19))],
+        [/gtfsrt\/alerts/, () => encodeAlerts([
+          { id: "now", text: BYPASS },
+          { id: "over", text: SUB_DELAY, periods: [["07:00:00", "08:00:00"]] },
+          { id: "lift", text: "Leaside: Elevator out of service." },
+        ])],
       ],
     };
   });
@@ -1137,6 +1164,28 @@ describe("createLiveSource", () => {
     assert.ok(await src.snapshot(), "one-minute-old predictions still count");
     clock += 3 * 60000;
     assert.equal(await src.snapshot(), null);
+  });
+
+  it("serves the alerts in effect, parsed, refreshing them every minute", async () => {
+    const src = createLiveSource({ fetch: fakeFetch });
+    assert.deepEqual((await src.alerts()).map((a) => [a.id, a.effect]), [["now", "closure"]], "no schedule needed");
+    await src.alerts();
+    clock += 59000;
+    await src.alerts();
+    assert.equal(net.calls.filter((u) => /gtfsrt\/alerts/.test(u)).length, 1);
+    clock += 1000;
+    await src.alerts();
+    assert.equal(net.calls.filter((u) => /gtfsrt\/alerts/.test(u)).length, 2);
+  });
+
+  it("rides out alert feed failures for a while, then reports none", async () => {
+    const src = createLiveSource({ fetch: fakeFetch });
+    await src.alerts();
+    net.routes[3][1] = undefined;
+    clock += 5 * 60000;
+    assert.equal((await src.alerts()).length, 1);
+    clock += 6 * 60000;
+    assert.deepEqual(await src.alerts(), []);
   });
 
   it("retries a failed schedule download later, not on every request", async () => {
@@ -1593,6 +1642,24 @@ describe("trip tracker", () => {
     assert.equal(r.live, false);
   });
 
+  it("adds a subway delay from the alerts, and announces each alert once", async () => {
+    const TRIP_S = route(PW(60, [O, B1]), PT("08:03:00", "08:20:00", "2", "Ossington Station", "Bloor-Yonge Station", [B1, [43.67, -79.4], B2], "SUBWAY"), PW(60, [B2, DEST]));
+    const delay = "Line 2 Bloor-Danforth: Delays of up to 10 minutes eastbound.";
+    const state = { alerts: [alertOf(delay)] };
+    const t = tracker([TRIP_S], { snapshot: async () => null, alerts: async () => state.alerts });
+    let r = await start(t);
+    assert.equal(r.etaISO, isoAt("08:31:00"));
+    assert.equal(r.legs[0].delayMin, 10);
+    assert.deepEqual(r.alerts.map((a) => [a.line, a.effect, a.text]), [["2", "delay", delay]]);
+    assert.equal(r.announcement, `On the way. Walking to Line 2 at Ossington Station. Arriving about 8:31 AM. ${delay}`);
+    assert.equal((await poll(t, "08:02:00")).announcementId, 1, "not again");
+    const bypass = "Line 2 Bloor-Danforth: Bypass eastbound at Bloor-Yonge station due to a security incident.";
+    state.alerts = [...state.alerts, alertOf(bypass)];
+    r = await poll(t, "08:03:00");
+    assert.equal(r.announcement, `Service alert. Arriving about 8:31 AM. ${bypass}`);
+    assert.equal(r.announcementId, 2);
+  });
+
   it("reports an empty plan as an error", async () => {
     assert.deepEqual(await start(tracker([])), { ok: false, error: "no route found" });
   });
@@ -1669,3 +1736,234 @@ describe("HTTP server: /trip", () => {
     assert.equal(google.calls.length, 0);
   });
 });
+
+// =============================================================================
+// ---- Vehicle positions and service alerts ------------------------------------
+describe("decodeAlerts", () => {
+  it("reads alerts' periods, routes, stops and English text", () => {
+    const feed = decodeAlerts(
+      encodeAlerts([
+        { id: "a1", text: "Line 2 Bloor-Danforth: Delays.", fr: "Ligne 2: retards.", routes: ["504", "505"], stops: ["123"], periods: [["08:00:00", "09:00:00"], [null, "10:00:00"]] },
+      ]),
+    );
+    assert.equal(feed.timestampMs, ms("08:10:00"));
+    assert.deepEqual(feed.alerts, [
+      {
+        id: "a1",
+        periods: [{ startMs: ms("08:00:00"), endMs: ms("09:00:00") }, { startMs: null, endMs: ms("10:00:00") }],
+        routeIds: ["504", "505"],
+        stopIds: ["123"],
+        header: "Line 2 Bloor-Danforth: Delays.",
+        description: "Line 2 Bloor-Danforth: Delays.",
+      },
+    ]);
+  });
+});
+
+const alertOf = (text, extra = {}) => parseAlert({ id: text.slice(0, 24), description: text, periods: [], ...extra });
+const BYPASS = "Line 2 Bloor-Danforth: Bypass eastbound at Broadview station due to a security incident. Thank you for your patience.";
+const DELAY_15 = "Line 2 Bloor-Danforth: Delays of up to 15 minutes eastbound from Kipling to Broadview stations due to a signal problem.";
+const CLOSED_WEST = "Line 2 Bloor-Danforth: No service between St George and Kipling stations while we investigate a security incident. Shuttle buses are running.";
+const DETOUR_504 = "504 King: Detour westbound via Church St, Richmond St E, York St, Queen St E and Spadina Ave due to a collision.";
+
+describe("parseAlert", () => {
+  it("reads which line, what, which way and where from the TTC's wording", () => {
+    const a = alertOf(BYPASS);
+    assert.deepEqual(
+      { effect: a.effect, lines: a.lines, routes: a.routes, ways: [...a.ways], span: a.span, at: a.at, delayMs: a.delayMs },
+      { effect: "closure", lines: ["2"], routes: [], ways: ["east"], span: null, at: ["broadview"], delayMs: 0 },
+    );
+    const d = alertOf(DETOUR_504);
+    assert.deepEqual({ effect: d.effect, lines: d.lines, routes: d.routes, ways: [...d.ways] }, { effect: "detour", lines: [], routes: ["504"], ways: ["west"] });
+    assert.equal(d.text, DETOUR_504);
+  });
+
+  it("reads a stretch of line, given either way", () => {
+    assert.deepEqual(alertOf(CLOSED_WEST).span, ["st george", "kipling"]);
+    assert.deepEqual(alertOf(DELAY_15).span, ["kipling", "broadview"]);
+    assert.deepEqual(alertOf("Line 1 Yonge-University: No service between St Clair and Finch while we investigate.").span, ["st clair", "finch"]);
+  });
+
+  it("takes the longest delay stated, or ALERT_DELAY_MIN when none is", () => {
+    assert.equal(alertOf(DELAY_15).delayMs, 15 * 60000);
+    assert.equal(alertOf("Line 1: Delays of 5 to 10 minutes northbound.").delayMs, 10 * 60000);
+    assert.equal(alertOf("Line 2 Bloor-Danforth: Trains are moving slowly westbound.").delayMs, 5 * 60000);
+  });
+
+  it("reads several lines in one subject", () => {
+    assert.deepEqual(alertOf("Lines 1 and 2: No service at St George station due to a fire investigation.").lines, ["1", "2"]);
+  });
+
+  it("ignores alerts about no line or route, and ones saying service is back", () => {
+    assert.equal(alertOf("Leaside: Elevator out of service between Eglinton Avenue north side entrance and concourse."), null);
+    assert.equal(alertOf("Have proof of payment ready for inspection."), null);
+    assert.equal(alertOf("Line 2 Bloor-Danforth: Regular service has resumed."), null);
+    assert.deepEqual(parseAlerts({ alerts: [{ id: "x", description: BYPASS }, { id: "y", description: "Please look both ways." }] }).map((a) => a.id), ["x"]);
+  });
+
+  it("names stations the same way Google and the TTC do", () => {
+    assert.equal(stationKey("St. George Station"), "st george");
+    assert.equal(stationKey("Bloor-Yonge Station"), "bloor yonge");
+    assert.equal(stationKey("Queen's Park"), "queens park");
+    assert.equal(stationKey("Eglinton West"), "cedarvale");
+    assert.equal(stationKey("Dundas Station"), "tmu");
+    assert.equal(stationKey("Dundas West Station"), "dundas west");
+  });
+});
+
+describe("alertsFor", () => {
+  const sub = (line, from, to, vehicle = "SUBWAY") => [
+    { line, from: `${from} Station`, to: `${to} Station` },
+    { line, vehicle, from: LL(43.66, -79.43), to: LL(43.67, -79.39) },
+  ];
+  const hit = (text, ride) => alertsFor([alertOf(text)], ...ride);
+  const none = { alerts: [], delayMs: 0, disrupted: false };
+
+  it("delays a ride on the stretch and in the direction the alert names", () => {
+    const r = hit(DELAY_15, sub("2", "Dundas West", "Bloor-Yonge"));
+    assert.equal(r.delayMs, 15 * 60000);
+    assert.equal(r.disrupted, false);
+    assert.deepEqual(r.alerts.map((a) => a.effect), ["delay"]);
+    assert.deepEqual(hit(DELAY_15, sub("2", "Bloor-Yonge", "Dundas West")), none, "westbound");
+    assert.deepEqual(hit(DELAY_15, sub("2", "Pape", "Kennedy")), none, "east of the delays");
+  });
+
+  it("marks a ride disrupted only when the closure covers more than its end", () => {
+    assert.equal(hit(CLOSED_WEST, sub("2", "Dundas West", "Bloor-Yonge")).disrupted, true);
+    assert.deepEqual(hit(CLOSED_WEST, sub("2", "St George", "Bloor-Yonge")), none);
+  });
+
+  it("counts a station bypass only where you get on or off", () => {
+    assert.equal(hit(BYPASS, sub("2", "Bloor-Yonge", "Broadview")).disrupted, true);
+    assert.deepEqual(hit(BYPASS, sub("2", "Bloor-Yonge", "Pape")), none, "passing through");
+    assert.deepEqual(hit(BYPASS, sub("2", "Broadview", "Bloor-Yonge")), none, "westbound");
+  });
+
+  it("knows Line 1 runs south to Union and north from it", () => {
+    const south = "Line 1 Yonge-University: Delays of up to 10 minutes southbound.";
+    assert.equal(hit(south, sub("1", "Queen's Park", "Union")).delayMs, 10 * 60000);
+    assert.deepEqual(hit(south, sub("1", "Union", "Bloor-Yonge")), none);
+    assert.equal(hit(south, sub("1", "St Patrick", "Queen")).delayMs, 10 * 60000, "through Union: both ways");
+  });
+
+  it("can't place stations on lines it has no list for: delays count, closures are only passed on", () => {
+    const ride = sub("5", "Kennedy", "Science Centre", "TRAM");
+    const closed = hit("Line 5 Eglinton: No service between Kennedy and Laird stations.", ride);
+    assert.equal(closed.disrupted, false);
+    assert.equal(closed.alerts.length, 1);
+    assert.equal(hit("Line 5 Eglinton: Delays of up to 8 minutes between Kennedy and Laird.", ride).delayMs, 8 * 60000);
+  });
+
+  it("disrupts every ride on a line closed outright", () => {
+    assert.equal(hit("Line 4 Sheppard: No service due to a power problem.", sub("4", "Sheppard-Yonge", "Leslie")).disrupted, true);
+  });
+
+  it("passes bus and streetcar alerts on, without changing anything, in the direction named", () => {
+    const west = [{ line: "504A", from: "King St at Church", to: "King St at Spadina" }, { line: "504A", vehicle: "TRAM", from: LL(43.649, -79.376), to: LL(43.645, -79.395) }];
+    const r = alertsFor([alertOf(DETOUR_504)], ...west);
+    assert.deepEqual({ ...r, alerts: r.alerts.map((a) => a.text) }, { alerts: [DETOUR_504], delayMs: 0, disrupted: false });
+    const east = [west[0], { ...west[1], from: west[1].to, to: west[1].from }];
+    assert.deepEqual(alertsFor([alertOf(DETOUR_504)], ...east), none);
+  });
+
+  it("keeps subway alerts off buses numbered like the line, and route alerts off the subway", () => {
+    assert.deepEqual(hit(DELAY_15, sub("2", "Dundas West", "Bloor-Yonge", "BUS")), none);
+    assert.deepEqual(hit("2 Line 2 Shuttle: Detour eastbound.", sub("2", "Dundas West", "Bloor-Yonge")), none);
+  });
+});
+
+// Bus 29 to Dufferin, then Line 2 east to Bloor-Yonge, arriving 08:51.
+const TS = (dep, arr, line, from, to) => {
+  const step = T(dep, arr, line, from, to);
+  step.transitDetails.transitLine.vehicle.type = "SUBWAY";
+  return step;
+};
+const SUB = route(W(60), T("08:20:00", "08:30:00", "29", "Home Stop", "Dufferin Station"), W(60), TS("08:35:00", "08:50:00", "2", "Dufferin Station", "Bloor-Yonge Station"), W(60));
+const SUB_DELAY = "Line 2 Bloor-Danforth: Delays of up to 10 minutes eastbound due to a signal problem.";
+const SUB_CLOSED = "Line 2 Bloor-Danforth: No service between Keele and Broadview stations while we investigate.";
+
+describe("applyAlerts", () => {
+  const R_SUB = summarizeRoute(stepsOf(SUB));
+
+  it("makes a delayed subway ride take longer, moving the rides before it earlier", () => {
+    const r = applyAlerts(R_SUB, [alertOf(SUB_DELAY)]);
+    assert.equal(r.leaveHouseMs, R_SUB.leaveHouseMs - 10 * 60000);
+    assert.equal(r.arriveWorkMs, R_SUB.arriveWorkMs);
+    assert.deepEqual(
+      r.legs.map((l) => [l.line, l.departISO, l.arriveISO, l.scheduledDepartISO, l.delayMin, l.alerts?.length]),
+      [
+        ["29", isoAt("08:10:00"), isoAt("08:20:00"), at("08:20:00"), undefined, undefined],
+        ["2", isoAt("08:25:00"), at("08:50:00"), at("08:35:00"), 10, 1],
+      ],
+    );
+    assert.equal(r.disrupted, false);
+    assert.equal(R_SUB.legs[0].departISO, at("08:20:00"), "the original is untouched");
+  });
+
+  it("adds up delays on more than one subway ride", () => {
+    const two = summarizeRoute(stepsOf(route(W(60), TS("08:20:00", "08:30:00", "1", "Union Station", "St George Station"), W(60), TS("08:35:00", "08:50:00", "2", "St George Station", "Bloor-Yonge Station"), W(60))));
+    const r = applyAlerts(two, [alertOf(SUB_DELAY), alertOf("Line 1 Yonge-University: Delays of up to 4 minutes northbound.")]);
+    assert.equal(r.leaveHouseMs, two.leaveHouseMs - 14 * 60000);
+    assert.equal(r.legs[0].departISO, isoAt("08:06:00"));
+  });
+
+  it("marks the route disrupted for a closure on your stretch", () => {
+    assert.equal(applyAlerts(R_SUB, [alertOf(SUB_CLOSED)]).disrupted, true);
+  });
+
+  it("returns the route itself when no alert concerns it", () => {
+    assert.equal(applyAlerts(R_SUB, [alertOf(DETOUR_504)]), R_SUB);
+    assert.equal(applyAlerts(R_SUB, []), R_SUB);
+  });
+
+  it("lets live re-timing keep the subway's delay and find a bus for the earlier connection", () => {
+    const delayed = applyAlerts(R_SUB, [alertOf(SUB_DELAY)]);
+    // Must reach Dufferin by 08:25 − 1 walk − 4 = 08:20.
+    const opts = (ride) => (ride.line === "29" ? [{ departMs: ms("08:08:00"), arriveMs: ms("08:19:00") }, { departMs: ms("08:12:00"), arriveMs: ms("08:22:00") }] : null);
+    const r = retimeRoute(delayed, opts, ms("08:57:00"));
+    assert.equal(r.legs[0].departISO, isoAt("08:08:00"));
+    assert.equal(r.legs[0].scheduledDepartISO, at("08:20:00"), "the timetable's time, not the shifted one");
+    assert.equal(r.legs[1].delayMin, 10);
+  });
+});
+
+describe("chooseCommute with service alerts", () => {
+  const plan = () => planCommute(DEADLINE, {}, ms("07:30:00"));
+  const choose = async (routes, texts) => {
+    mockGoogle(routes);
+    return chooseCommute(await plan(), { now: ms("07:30:00"), alerts: texts.map((t) => alertOf(t)) });
+  };
+
+  it("leaves earlier for a subway delay, and says why", async () => {
+    const r = await choose([Z, SUB], [SUB_DELAY]);
+    assert.equal(r.route, "29 → 2");
+    assert.equal(r.leaveAtISO, isoAt("08:07:00"));
+    assert.equal(r.arriveAtISO, isoAt("08:51:00"));
+    assert.equal(r.disrupted, false);
+    assert.deepEqual(r.alerts, [{ id: SUB_DELAY.slice(0, 24), line: "2", effect: "delay", text: SUB_DELAY }]);
+    assert.equal(r.summary, `Take 29 from Home Stop at 8:10 AM, then 2 from Dufferin Station at 8:25 AM. Arrive 8:51 AM. ${SUB_DELAY}`);
+  });
+
+  it("avoids a route through a closed stretch, even when it leaves later", async () => {
+    const r = await choose([Z, SUB], [SUB_CLOSED]);
+    assert.equal(r.route, "Z");
+    assert.equal(r.disrupted, false);
+    assert.deepEqual(r.alerts, []);
+    assert.deepEqual(r.alternatives, [], "the disrupted route isn't offered as an alternative");
+  });
+
+  it("still answers when every route is disrupted, and says so", async () => {
+    const r = await choose([SUB], [SUB_CLOSED]);
+    assert.equal(r.route, "29 → 2");
+    assert.equal(r.disrupted, true);
+    assert.match(r.summary, /No service between Keele and Broadview/);
+  });
+
+  it("reports no alerts when there are none", async () => {
+    const r = await best([Z, SUB]);
+    assert.equal(r.disrupted, false);
+    assert.deepEqual(r.alerts, []);
+    assert.equal(r.summary, "Take 29 from Home Stop at 8:20 AM, then 2 from Dufferin Station at 8:35 AM. Arrive 8:51 AM.");
+  });
+});
+

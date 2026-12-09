@@ -13,7 +13,11 @@
 // the TTC's live predictions. Each poll records the vehicles due at every
 // stop you might board at, so after one leaves, its predictions can still be
 // followed to your stop. That keeps the ETA moving between fixes.
+//
+// Service alerts about the rides still ahead are reported and announced, and
+// a subway delay is added to the ride (see alerts.js).
 import { ANNOUNCE_SHIFT_MIN, ANNOUNCE_SOON_MIN } from "./config.js";
+import { alertsFor } from "./alerts.js";
 import { fmtTime } from "./commute.js";
 import { decodePolyline, metres, pathLength, project } from "./geo.js";
 import { iso, summarizeRoute, walkMs } from "./route-analysis.js";
@@ -107,9 +111,11 @@ const track = (s, readyAt, now, index) => {
 };
 
 // When vehicle v gets to the end of ride segment s. Once it has left the
-// boarding stop, its own predictions take over.
+// boarding stop, its own predictions take over. An untracked one (the
+// subway) is held up by any delay the alerts report.
 const arrival = (s, v, now, index) => {
-  if (v.tripId && v.departMs < now && index?.following) {
+  if (!v.tripId) return v.arriveMs + (s.delayMs ?? 0);
+  if (v.departMs < now && index?.following) {
     const f = index.following(v.tripId, s.ride);
     if (f?.passed) v.arriveMs = Math.min(v.arriveMs, now);
     else if (f?.arriveMs != null) {
@@ -230,13 +236,27 @@ const describe = (c, sim, now) => {
 const rideLegs = (c, sim) =>
   sim.timeline
     .filter((e) => e.vehicle)
-    .map(({ i, board, end, vehicle: v }) => ({
-      ...c.segs[i].leg,
-      departISO: iso(board),
-      arriveISO: iso(end),
-      live: !!v.live,
-      ...(v.change && { change: { at: v.change.stop, departISO: iso(v.change.departMs) } }),
-    }));
+    .map(({ i, board, end, vehicle: v }) => {
+      const s = c.segs[i];
+      return {
+        ...s.leg,
+        departISO: iso(board),
+        arriveISO: iso(end),
+        live: !!v.live,
+        ...(v.change && { change: { at: v.change.stop, departISO: iso(v.change.departMs) } }),
+        ...(s.alerts?.length && { alerts: s.alerts }),
+        ...(!v.tripId && s.delayMs && { delayMin: Math.round(s.delayMs / MIN_MS) }),
+      };
+    });
+
+// Each alert about the rides still ahead, once.
+const alertsAhead = (c, sim, now) => [
+  ...new Map(
+    sim.timeline
+      .filter((e) => e.vehicle && e.end > now)
+      .flatMap((e) => (c.segs[e.i].alerts ?? []).map((a) => [a.id, { line: c.segs[e.i].leg.line, ...a }])),
+  ).values(),
+];
 
 const arrivingText = (earliest, latest) =>
   latest - earliest < 2 * MIN_MS
@@ -244,10 +264,13 @@ const arrivingText = (earliest, latest) =>
     : `Arriving between ${fmtTime(earliest)} and ${fmtTime(latest)}.`;
 
 // Decides whether anything is worth announcing since the last announcement.
+// An alert is announced once, with whatever else there is to say.
 const announce = (trip, r) => {
   const a = trip.announced;
+  const fresh = r.arrived ? [] : r.alerts.filter((x) => !trip.alertsSaid.has(x.id));
   const say = (text) => {
-    trip.announcement = text;
+    trip.announcement = [text, ...fresh.map((x) => x.text)].join(" ");
+    for (const x of fresh) trip.alertsSaid.add(x.id);
     trip.announcementId++;
     trip.announced = {
       etaMs: r.etaMs,
@@ -266,6 +289,8 @@ const announce = (trip, r) => {
     say(`About ${Math.max(1, r.etaInMin)} minutes away.`);
   } else if (!a.soon && Math.abs(r.etaMs - a.etaMs) >= ANNOUNCE_SHIFT_MIN * MIN_MS) {
     say(`${r.etaMs > a.etaMs ? "Running late" : "Running early"}. Now arriving about ${fmtTime(r.etaMs)}.`);
+  } else if (fresh.length) {
+    say(`Service alert. Arriving about ${fmtTime(r.etaMs)}.`);
   }
 };
 
@@ -290,6 +315,24 @@ export const createTripTracker = ({ plan, live = null }) => {
     } catch {
       return null;
     }
+  };
+  const alertsNow = async (now) => {
+    try {
+      return (await live?.alerts?.(now)) ?? [];
+    } catch {
+      return [];
+    }
+  };
+
+  // Attaches the alerts about each ride still possible to its segment.
+  const noteAlerts = (trip, alerts) => {
+    for (const c of trip.candidates)
+      for (const s of c.segs) {
+        if (s.type !== "ride") continue;
+        const f = alertsFor(alerts, s.leg, s.ride);
+        s.alerts = f.alerts;
+        s.delayMs = f.delayMs;
+      }
   };
 
   const expired = (trip, now) =>
@@ -356,6 +399,7 @@ export const createTripTracker = ({ plan, live = null }) => {
         status: "Arrived",
         live: false,
         legs: [],
+        alerts: [],
         routes: [],
       };
     } else {
@@ -393,6 +437,7 @@ export const createTripTracker = ({ plan, live = null }) => {
         status,
         live: legs.some((l) => l.live),
         legs,
+        alerts: alertsAhead(likely.c, likely.sim, now),
         routes: sims.map((x) => ({
           route: x.c.route,
           etaISO: iso(x.etaMs),
@@ -439,9 +484,12 @@ export const createTripTracker = ({ plan, live = null }) => {
           announcementId: 0,
           announcement: null,
           announced: null,
+          alertsSaid: new Set(),
         };
         trips.set(id, trip);
-        return report(trip, now, await snapshot(now));
+        const [index, alerts] = await Promise.all([snapshot(now), alertsNow(now)]);
+        noteAlerts(trip, alerts);
+        return report(trip, now, index);
       }),
 
     // fix: { lat, lng, accuracyM, atMs } or null -> the trip's progress.
@@ -452,7 +500,7 @@ export const createTripTracker = ({ plan, live = null }) => {
           trips.delete(id);
           return { ok: true, active: false };
         }
-        const index = await snapshot(now);
+        const [index, alerts] = await Promise.all([snapshot(now), alertsNow(now)]);
         if (
           fix &&
           trip.arrivedMs == null &&
@@ -463,6 +511,7 @@ export const createTripTracker = ({ plan, live = null }) => {
           trip.lastFixMs = f.atMs;
           await applyFix(trip, f, now, index);
         }
+        noteAlerts(trip, alerts); // after any re-plan
         return report(trip, now, index);
       }),
 

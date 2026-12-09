@@ -77,7 +77,7 @@ export const summarizeRoute = (steps) => {
 };
 
 // Derives the route-level times from its rides.
-const timed = (route) => {
+export const timed = (route) => {
   const first = route.rides[0];
   const last = route.rides.at(-1);
   return {
@@ -113,7 +113,8 @@ export const retimeRoute = (route, liveOptions, arriveByMs) => {
         departISO: iso(pick.departMs),
         arriveISO: iso(pick.arriveMs),
         live: true,
-        scheduledDepartISO: legs[k].departISO,
+        // Already set when an alert moved the leg (applyAlerts).
+        scheduledDepartISO: legs[k].scheduledDepartISO ?? legs[k].departISO,
         ...(pick.change && {
           change: { at: pick.change.stop, departISO: iso(pick.change.departMs) },
         }),

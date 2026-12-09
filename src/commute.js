@@ -6,6 +6,7 @@ import {
   resolveConfig,
 } from "./config.js";
 import { fetchTransitRoutes } from "./google.js";
+import { applyAlerts } from "./alerts.js";
 import {
   toMs,
   iso,
@@ -182,14 +183,19 @@ export const planCommute = async (
   };
 };
 
-// The cheap half: re-times the planned routes with live predictions (when
+// The cheap half: applies service alerts (when `alerts` is given: parsed,
+// in effect now), re-times the planned routes with live predictions (when
 // `live` is given) and picks the one that lets you leave latest as of `now`.
 // -> { ok: true, ... } | { ok: false, error }
-export const chooseCommute = (plan, { now = Date.now(), live = null } = {}) => {
+export const chooseCommute = (plan, { now = Date.now(), live = null, alerts = null } = {}) => {
   if (!plan.ok) return plan;
   const meetsBuffer = (s) => s.arriveWorkMs <= plan.bufferedMs;
 
-  let routes = plan.candidates;
+  // Before re-timing: a delayed subway ride moves the rides before it
+  // earlier, and live re-timing then finds vehicles for those.
+  let routes = alerts?.length
+    ? plan.candidates.map((s) => applyAlerts(s, alerts))
+    : plan.candidates;
   if (live) {
     // Keep each route at least as punctual as planned: one that met the
     // buffer must still meet it.
@@ -214,8 +220,11 @@ export const chooseCommute = (plan, { now = Date.now(), live = null } = {}) => {
     return { ok: false, error: "too late: every viable route leaves before now" };
   }
 
-  const buffered = candidates.filter(meetsBuffer);
-  const pool = buffered.length ? buffered : candidates;
+  // A route through a closed stretch of subway is a last resort.
+  const clear = candidates.filter((s) => !s.disrupted);
+  const usable = clear.length ? clear : candidates;
+  const buffered = usable.filter(meetsBuffer);
+  const pool = buffered.length ? buffered : usable;
   // Leave as late as possible; on a tie, prefer the route that arrives earlier.
   pool.sort(
     (a, b) =>
@@ -233,6 +242,10 @@ export const chooseCommute = (plan, { now = Date.now(), live = null } = {}) => {
           : ""),
     )
     .join(", then ");
+  // Each alert on the route once, with the line it was found on.
+  const alertsOn = [
+    ...new Map(legs.flatMap((l) => (l.alerts ?? []).map((a) => [a.id, { line: l.line, ...a }]))).values(),
+  ];
 
   return {
     ok: true,
@@ -242,8 +255,10 @@ export const chooseCommute = (plan, { now = Date.now(), live = null } = {}) => {
     route: w.lineNames,
     legs,
     live: legs.some((l) => l.live),
-    summary: `Take ${legText}. Arrive ${fmtTime(w.arriveWorkMs)}.`,
+    summary: [`Take ${legText}. Arrive ${fmtTime(w.arriveWorkMs)}.`, ...alertsOn.map((a) => a.text)].join(" "),
     arrivalBufferMet: buffered.length > 0,
+    disrupted: !!w.disrupted,
+    alerts: alertsOn,
     alternatives: pool.slice(1, 4).map((r) => ({
       route: r.lineNames,
       leaveAtISO: iso(r.leaveHouseMs),

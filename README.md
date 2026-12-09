@@ -2,7 +2,7 @@
 
 A small HTTP service that tells you the **latest you can leave** and still reach your destination on time by TTC (Toronto transit).
 
-You give it an arrival deadline. It asks the Google Routes API for transit options and drops any route whose transfers are too tight to make. When live data is available, it re-times bus and streetcar rides with the TTC's real-time predictions. It returns the route that lets you leave last, plus a `leaveInMin` countdown. It was built to be polled by Home Assistant, but any HTTP client works.
+You give it an arrival deadline. It asks the Google Routes API for transit options and drops any route whose transfers are too tight to make. When live data is available, it re-times bus and streetcar rides with the TTC's real-time predictions, and allows for subway delays and closures in the TTC's service alerts. It returns the route that lets you leave last, plus a `leaveInMin` countdown. It was built to be polled by Home Assistant, but any HTTP client works.
 
 Once you're on your way, it can also follow the trip and keep a live ETA, for example to announce on a speaker at home when you'll arrive. You don't have to say which route you're taking: it works that out from your phone's location. See [Trips in progress](#trips-in-progress).
 
@@ -18,9 +18,15 @@ Once you're on your way, it can also follow the trip and keep a live ETA, for ex
 
    A repaired route is kept only if it could still be the winner.
 3. **Re-time with live data (optional).** Each bus and streetcar ride departing within `LIVE_HORIZON_MIN` is matched to vehicles in the TTC's GTFS-Realtime feed, using stop positions from the TTC's BusTime schedule. Google's branch names (`63B`) are matched to the TTC's route numbers (`63`). The feed only predicts about 30 minutes ahead and leaves out each trip's last stop. When your stop isn't in the feed, the arrival time is estimated from the trip's schedule instead. When the bus you'd board ends its trip before your stop, as most northbound 63s do at Ossington Station, the ride continues on the first tracked bus on the same route that leaves that stop at least 2 minutes after you get there and goes on to your stop. The leg then says where to change. The route is then worked backward from the deadline, catching the latest tracked vehicle that still makes each connection. Subway rides aren't in the feed, so they keep their scheduled times.
-4. **Choose.** The service picks the route that leaves latest and still meets the arrival buffer. If no route meets the buffer, it picks from routes that meet the hard deadline. Ties go to the earlier arrival.
+4. **Apply service alerts (optional, with live data).** The TTC's service alerts are read for the lines on each route. They are applied before step 3.
+   - **Subway delay.** A delay on a stretch you ride makes that ride take longer, by the minutes the alert gives, or `ALERT_DELAY_MIN` if it gives none. The rides before it move earlier to match, so you leave earlier. Step 3 then finds real vehicles for those earlier rides where it can.
+   - **Subway closure.** A closure on a stretch you ride ("No service between…", "Bypass… at" the station where you get on or off) marks the route `disrupted`.
+   - **Bus and streetcar alerts** (detours, for example) are passed on but don't change any times, because the live predictions already reflect them.
 
-The Google plan is cached for 3 minutes, and failed lookups are cached for 30 seconds. Step 4, and step 3 when enabled, run again on every request. That keeps the countdown current, drops routes that have already left, and keeps live predictions fresh without extra billed Google calls.
+   For Lines 1, 2 and 4, the service knows the order of the stations, so it can tell whether the alert's stretch of line and direction are yours. On other lines, a closure on named stations is passed on but doesn't mark the route disrupted, while a delay is still applied.
+5. **Choose.** The service picks the route that leaves latest and still meets the arrival buffer. If no route meets the buffer, it picks from routes that meet the hard deadline. Ties go to the earlier arrival. A `disrupted` route is chosen only if every route is disrupted.
+
+The Google plan is cached for 3 minutes, and failed lookups are cached for 30 seconds. Steps 3 to 5 run again on every request. That keeps the countdown current, drops routes that have already left, and keeps live predictions fresh without extra billed Google calls.
 
 ## Quick start
 
@@ -88,6 +94,8 @@ A successful response looks like this. The values are illustrative, and `legs` i
   "live": true,
   "summary": "Take 505 from Dundas St West at Ossington Ave at 8:38 AM, then 2 from Dundas West Station at 8:47 AM. Arrive 8:55 AM.",
   "arrivalBufferMet": true,
+  "disrupted": false,
+  "alerts": [],
   "alternatives": [
     { "route": "29 → 2", "leaveAtISO": "…", "arriveAtISO": "…" }
   ],
@@ -99,6 +107,9 @@ A successful response looks like this. The values are illustrative, and `legs` i
 - `live` is `true` when at least one leg was re-timed from real-time predictions. Those legs also include `scheduledDepartISO`.
 - A live leg can also include `change: { at, departISO }`. This means the bus you board ends its trip at `at`, and you continue on another bus on the same line, leaving at `departISO`. The `summary` says so too.
 - `arrivalBufferMet` is `false` when no route arrives `ARRIVAL_BUFFER_MIN` early, so the chosen route only meets the hard deadline.
+- `alerts` lists the service alerts about the chosen route's lines, as `{ id, line, effect, text }`. `effect` is `delay`, `closure`, `detour` or `other`, and `text` is the TTC's wording. The legs they concern have them too. The `summary` ends with their text.
+- A subway leg delayed by an alert has `delayMin` and `scheduledDepartISO`. Rides before it that moved earlier have `scheduledDepartISO` too.
+- `disrupted` is `true` when an alert closes part of the subway you'd ride, and no undisrupted route was left to choose.
 - `alternatives` lists up to three runner-up routes.
 
 **Errors** return **HTTP 200** with `ok: false`, so Home Assistant can still read the body:
@@ -184,10 +195,11 @@ With no trip in progress, it returns `{ "ok": true, "active": false }`. Otherwis
 - `etaISO` and `route` are for the likeliest route: of those that fit your last location best, the quickest. `routes` lists every route still possible, quickest first.
 - `resolved` is `true` once only one route is left.
 - `stage` is `walking`, `waiting`, `riding` or `arrived`. `status` says the same thing in words.
-- `legs` lists the rides still to come on the likeliest route, including the one you're on. A leg can include `change`, as in `/commute`.
+- `legs` lists the rides still to come on the likeliest route, including the one you're on. A leg can include `change`, `alerts` and `delayMin`, as in `/commute`. A subway delay from an alert is added to the ETA.
+- `alerts` lists the service alerts about the rides still to come on the likeliest route, as in `/commute`.
 - `arrived` becomes `true` when a location is within 150 m of the destination.
 - `offRoute` is `true` when your last location fit none of the routes and the service couldn't re-plan yet.
-- `announcement` is a sentence worth saying out loud, and `announcementId` goes up by one each time it changes. A new one is made when the trip starts, when the route becomes known, when the ETA moves by `ANNOUNCE_SHIFT_MIN` or more, once when you're `ANNOUNCE_SOON_MIN` away, and when you arrive.
+- `announcement` is a sentence worth saying out loud, and `announcementId` goes up by one each time it changes. A new one is made when the trip starts, when the route becomes known, when the ETA moves by `ANNOUNCE_SHIFT_MIN` or more, once when you're `ANNOUNCE_SOON_MIN` away, and when you arrive. A service alert about the rides still to come is announced once, either added to one of those announcements or on its own as "Service alert. Arriving about…", followed by the TTC's text.
 
 #### `POST /trip/end`
 
@@ -219,6 +231,8 @@ All settings come from environment variables.
 | `TTC_LIVE`             | on                 | `0` turns off real-time re-timing and uses the schedule only. |
 | `LIVE_HORIZON_MIN`     | `30`               | Rides departing further out than this keep their scheduled times. |
 | `TTC_TRIP_UPDATES_URL` | `https://bustime.ttc.ca/gtfsrt/trips` | GTFS-RT TripUpdates feed. |
+| `TTC_ALERTS_URL`       | `https://bustime.ttc.ca/gtfsrt/alerts` | GTFS-RT Alerts feed. |
+| `ALERT_DELAY_MIN`      | `5`                | Subway delay to assume when an alert reports delays without saying how long. |
 | `TTC_GTFS_URL`         | (auto)             | Static GTFS zip. It must be the BusTime schedule ("Surface Routes and Schedules for BusTime"), because the main "TTC Routes and Schedules" zip uses different stop and trip ids from the feed. If unset, the URL is looked up in Toronto Open Data's catalogue. That lookup keeps working when the TTC republishes the zip under a new URL. |
 
 `GOOGLE_API_KEY`, `HOME_ADDRESS` and `WORK_ADDRESS` are read on each request. The other settings are read once at startup.
@@ -228,10 +242,10 @@ All settings come from environment variables.
 With `TTC_LIVE` on (the default), the service does the following:
 
 - It downloads the TTC's BusTime static GTFS (about 65 MB) at startup and again once a day. A failed download is retried after 10 minutes. The parsed schedule takes about 65 MB of memory.
-- While requests are coming in, it fetches the real-time feed at most once every 20 seconds.
-- It ignores predictions older than 3 minutes.
+- While requests are coming in, it fetches the predictions at most once every 20 seconds, and the service alerts at most once a minute.
+- It ignores predictions older than 3 minutes, and alerts it hasn't been able to refresh for 10 minutes.
 
-Live data only improves the schedule-based answer. If live data is missing, stale or broken, the service answers from the schedule. The same happens until the first schedule download finishes.
+Live data only improves the schedule-based answer. If live data is missing, stale or broken, the service answers from the schedule. The same happens until the first schedule download finishes. Without alerts, none are applied. Alerts don't need the schedule download, so they apply from the first request.
 
 ## Home Assistant
 
@@ -253,6 +267,8 @@ rest:
           - leaveAtISO
           - arriveAtISO
           - live
+          - disrupted
+          - alerts
           - error
 ```
 
@@ -371,19 +387,20 @@ npm test             # runs test.js with node:test; no network or API key needed
 npm run check:live   # checks live matching against the TTC's real data (downloads ~65 MB)
 ```
 
-`check:live` confirms the feed and the schedule share stop ids, runs a sample of real rides through live matching, and lists the next live 63 buses from Ossington & Queen. It exits non-zero if live matching looks broken. Run it if `live` stays `false` when it shouldn't, or after the TTC changes its data. Pass the path of a saved schedule zip to skip the download.
+`check:live` confirms the feed and the schedule share stop ids, runs a sample of real rides through live matching, lists the next live 63 buses from Ossington & Queen, and lists the current service alerts as the service reads them. It exits non-zero if live matching looks broken. Run it if `live` stays `false` when it shouldn't, or after the TTC changes its data. Pass the path of a saved schedule zip to skip the download.
 
 | File | Purpose |
 |------|---------|
 | [src/index.js](src/index.js) | Entry point: starts the server, warms the live source and handles SIGTERM. |
 | [src/server.js](src/server.js) | HTTP routing, plan caching, request coalescing, the `leaveInMin` countdown, and the `/trip` endpoints. |
-| [src/commute.js](src/commute.js) | `planCommute` (Google lookups and transfer repair) and `chooseCommute` (live re-timing and picking a route). |
+| [src/commute.js](src/commute.js) | `planCommute` (Google lookups and transfer repair) and `chooseCommute` (service alerts, live re-timing and picking a route). |
 | [src/trip.js](src/trip.js) | Trips in progress: following several possible routes, placing each location on them, and the live ETA and announcements. |
 | [src/geo.js](src/geo.js) | Distances, Google's encoded polylines, and placing a point on a path. |
 | [src/route-analysis.js](src/route-analysis.js) | Pure functions over Routes API steps: transfer gaps, summaries, splicing, live re-timing and deduplication. |
 | [src/google.js](src/google.js) | Routes API client with a timeout and a single retry. |
 | [src/live.js](src/live.js) | Fetches and refreshes the TTC feeds, matches Google rides to tracked vehicles, and follows a vehicle you're on. |
-| [src/gtfs-rt.js](src/gtfs-rt.js) | Minimal GTFS-Realtime TripUpdates protobuf decoder. |
+| [src/alerts.js](src/alerts.js) | Reads the TTC's service alerts (from their text) and applies them to rides: subway delays, closures, and which stretch and direction they cover. |
+| [src/gtfs-rt.js](src/gtfs-rt.js) | Minimal GTFS-Realtime decoder for TripUpdates and Alerts. |
 | [src/gtfs-static.js](src/gtfs-static.js) | Minimal zip and CSV reader for `routes.txt` and `stops.txt`, and a streaming reader for `stop_times.txt`. |
 | [scripts/check-live.js](scripts/check-live.js) | `npm run check:live`: live matching against real TTC data. |
 | [src/config.js](src/config.js) | Environment variables and waypoint parsing. |
