@@ -390,4 +390,4 @@ npm run check:live   # checks live matching against the TTC's real data (downloa
 
 ### Releases
 
-The image version is `MAJOR.MINOR` from [VERSION](VERSION), followed by the CI run number (for example `1.0.42`). Each merge to `main` publishes the tags `1.0.42`, `1.0`, `latest` and the short commit SHA. To bump the version, edit `VERSION`. Pull requests run the tests, check the `VERSION` format and confirm the image builds.
+Releases are versioned automatically from [Conventional Commit](https://www.conventionalcommits.org/) messages by [scripts/next-version.js](scripts/next-version.js). Each merge to `main` looks at the commits since the last `vX.Y.Z` tag: a breaking change (`feat!:`, `fix(scope)!:` or a `BREAKING CHANGE:` footer) bumps the major version, any `feat:` bumps the minor version, and anything else bumps the patch version. It then publishes the tags `1.4.2`, `1.4`, `latest` and the short commit SHA, and tags the commit `v1.4.2`. Pull requests run the tests, fail if a commit message or the PR title isn't a Conventional Commit (so a squash merge is versioned correctly too), and confirm the image builds.

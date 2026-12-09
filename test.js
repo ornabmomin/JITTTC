@@ -1669,3 +1669,42 @@ describe("HTTP server: /trip", () => {
     assert.equal(google.calls.length, 0);
   });
 });
+
+// ---- Release versioning -----------------------------------------------------
+const { parseCommit, bumpLevel, bump, latestRelease, nextVersion } = await import("./scripts/next-version.js");
+
+describe("release versioning", () => {
+  it("parses Conventional Commit headers", () => {
+    assert.deepEqual(parseCommit("feat: add X"), { type: "feat", breaking: false });
+    assert.deepEqual(parseCommit("fix(live): Y\n\nbody"), { type: "fix", breaking: false });
+    assert.deepEqual(parseCommit("feat(api)!: drop /old"), { type: "feat", breaking: true });
+    assert.deepEqual(parseCommit("refactor: Z\n\nBREAKING CHANGE: config renamed"), { type: "refactor", breaking: true });
+    assert.equal(parseCommit('Revert "feat: add X"').type, "revert");
+    assert.equal(parseCommit("Merge pull request #3 from a/b").type, "merge");
+  });
+
+  it("rejects messages that aren't Conventional Commits", () => {
+    for (const m of ["Add tests", "feet: typo", "feat:no space", "feat add X", "Feat: X", "feat(): X"])
+      assert.equal(parseCommit(m), null, m);
+  });
+
+  it("bumps by the most significant commit", () => {
+    assert.equal(bumpLevel(["fix: a", "docs: b", "Some old message"]), "patch");
+    assert.equal(bumpLevel(["fix: a", "feat: b"]), "minor");
+    assert.equal(bumpLevel(["feat: a", "fix!: b"]), "major");
+    assert.equal(bump("1.4.2", "patch"), "1.4.3");
+    assert.equal(bump("1.4.2", "minor"), "1.5.0");
+    assert.equal(bump("1.4.2", "major"), "2.0.0");
+  });
+
+  it("finds the highest release tag numerically", () => {
+    assert.equal(latestRelease(["v1.9.0", "v1.10.0", "v1.2.30", "nightly", "v2.0", ""]), "1.10.0");
+    assert.equal(latestRelease(["nightly", ""]), null);
+  });
+
+  it("works out the next version", () => {
+    assert.deepEqual(nextVersion(null, [], 57), { version: "1.0.57", level: "first release", isNew: true });
+    assert.deepEqual(nextVersion("1.0.57", ["feat: x"]), { version: "1.1.0", level: "minor", isNew: true });
+    assert.deepEqual(nextVersion("1.1.0", []), { version: "1.1.0", level: "none", isNew: false }, "re-run republishes");
+  });
+});
