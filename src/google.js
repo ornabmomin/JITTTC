@@ -3,13 +3,19 @@ import { REQUEST_TIMEOUT_MS } from "./config.js";
 const ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes";
 const RETRY_DELAY_MS = 300;
 
-const FIELD_MASK = [
+const FIELDS = [
   "routes.legs.steps.travelMode",
   "routes.legs.steps.staticDuration",
   "routes.legs.steps.transitDetails", // stopDetails, transitLine, headsign
-].join(",");
+];
+// Where each step goes, for following a trip in progress.
+const PATH_FIELDS = [
+  "routes.legs.steps.polyline",
+  "routes.legs.steps.startLocation",
+  "routes.legs.steps.endLocation",
+];
 
-const request = async (body, apiKey) => {
+const request = async (body, apiKey, fieldMask) => {
   let res;
   try {
     res = await fetch(ROUTES_URL, {
@@ -18,7 +24,7 @@ const request = async (body, apiKey) => {
       headers: {
         "Content-Type": "application/json",
         "X-Goog-Api-Key": apiKey,
-        "X-Goog-FieldMask": FIELD_MASK,
+        "X-Goog-FieldMask": fieldMask,
       },
       body: JSON.stringify(body),
     });
@@ -40,9 +46,17 @@ const request = async (body, apiKey) => {
   return data.routes ?? [];
 };
 
-// `time` is { arrivalTime } or { departureTime }, as RFC 3339 strings.
+// `time` is { arrivalTime } or { departureTime }, as RFC 3339 strings, or {}
+// for leaving now. `paths: true` adds each step's geometry.
 // Transient failures (network, 429, 5xx) are retried once.
-export const fetchTransitRoutes = async (origin, destination, time, apiKey) => {
+export const fetchTransitRoutes = async (
+  origin,
+  destination,
+  time,
+  apiKey,
+  { paths = false } = {},
+) => {
+  const fieldMask = [...FIELDS, ...(paths ? PATH_FIELDS : [])].join(",");
   const body = {
     origin,
     destination,
@@ -51,10 +65,10 @@ export const fetchTransitRoutes = async (origin, destination, time, apiKey) => {
     computeAlternativeRoutes: true,
   };
   try {
-    return await request(body, apiKey);
+    return await request(body, apiKey, fieldMask);
   } catch (err) {
     if (!err.retryable) throw err;
     await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
-    return request(body, apiKey);
+    return request(body, apiKey, fieldMask);
   }
 };

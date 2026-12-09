@@ -8,7 +8,7 @@ import {
 export const toMs = (iso) => new Date(iso).getTime();
 export const iso = (ms) => new Date(ms).toISOString();
 // Only used on the walking steps around and between vehicles. "300s" -> 300000
-const walkMs = (step) =>
+export const walkMs = (step) =>
   parseFloat(step?.staticDuration ?? "0") * 1000 * WALK_TIME_FACTOR;
 
 // Each navigation instruction is its own step, so a "walk" can be many steps.
