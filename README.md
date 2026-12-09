@@ -4,6 +4,8 @@ A small HTTP service that tells you the **latest you can leave** and still reach
 
 You give it an arrival deadline. It asks the Google Routes API for transit options and drops any route whose transfers are too tight to make. When live data is available, it re-times bus and streetcar rides with the TTC's real-time predictions. It returns the route that lets you leave last, plus a `leaveInMin` countdown. It was built to be polled by Home Assistant, but any HTTP client works.
 
+Once you're on your way, it can also follow the trip and keep a live ETA, for example to announce on a speaker at home when you'll arrive. You don't have to say which route you're taking: it works that out from your phone's location. See [Trips in progress](#trips-in-progress).
+
 - No npm dependencies. It uses only the Node standard library, including its own small GTFS-RT protobuf decoder and zip reader.
 - Requires Node 24 or later.
 
@@ -107,6 +109,90 @@ A successful response looks like this. The values are illustrative, and `legs` i
 
 Other errors include `no viable route found` and `missing or invalid ?arrive=`. A missing `GOOGLE_API_KEY` or a Routes API failure also returns its message here. HTTP 500 is used only for unexpected exceptions.
 
+### Trips in progress
+
+These endpoints follow a trip you've already started and keep an ETA for it. Home Assistant starts the trip, sends your phone's location on each poll, and reads the ETA back.
+
+**How it works out your route.** When the trip starts, the service asks Google once for every reasonable route from where you are, and follows all of them. Each location update is checked against each route's path. A route you're more than 200 m from (plus the location's accuracy) is dropped. Until only one is left, the response gives a range (`etaEarliestISO` to `etaLatestISO`). If your location fits none of them, because you took something Google didn't suggest, the trip is re-planned from where you are (at most every 2 minutes, and 6 times per trip).
+
+**Between location updates.** iOS sends a location only every few minutes. In between, the service assumes you're following the plan: walking at Google's pace, then catching the first vehicle once you're at the stop. Bus and streetcar times come from the TTC's live predictions. Each poll records which vehicles are due at the stops you might board at, so once a bus leaves, the service keeps following that bus's predictions to your stop. When a location update shows you on board, it works out which bus you're on from where you are and when. Subway rides use the schedule.
+
+Trips are kept in memory, so restarting the service ends them. A trip also ends 15 minutes after you arrive, or 4 hours after it started.
+
+#### `POST /trip/start`
+
+| Parameter     | Required | Description |
+|---------------|----------|-------------|
+| `at`          | yes      | Where you are: `lat,lng`, or an address. |
+| `destination` | no*      | An address, or `lat,lng`. Defaults to `HOME_ADDRESS`. |
+| `id`          | no       | Names the trip, if more than one person uses the service. Defaults to `default`. |
+
+Starting a trip replaces any trip in progress with the same `id`. It makes one Google call. It returns the same response as `GET /trip`.
+
+#### `GET /trip`
+
+| Parameter  | Required | Description |
+|------------|----------|-------------|
+| `at`       | no       | Your latest location, as `lat,lng`. Anything else (Home Assistant sends `None,None` when it has no location) is ignored. |
+| `accuracy` | no       | The location's accuracy in metres. |
+| `fixAt`    | no       | When the location was taken: epoch seconds, epoch milliseconds or ISO 8601. Defaults to now. A location that isn't newer than the last one is ignored. |
+| `id`       | no       | As for `/trip/start`. |
+
+Polling is cheap: it doesn't call Google unless your location fits none of the routes.
+
+With no trip in progress, it returns `{ "ok": true, "active": false }`. Otherwise:
+
+```json
+{
+  "ok": true,
+  "active": true,
+  "id": "default",
+  "startedISO": "2026-11-27T22:01:00.000Z",
+  "lastFixISO": "2026-11-27T22:09:30.000Z",
+  "arrived": false,
+  "etaISO": "2026-11-27T22:31:00.000Z",
+  "etaEarliestISO": "2026-11-27T22:31:00.000Z",
+  "etaLatestISO": "2026-11-27T22:31:00.000Z",
+  "etaInMin": 21,
+  "resolved": true,
+  "route": "505 → 2",
+  "stage": "riding",
+  "status": "On the 505 to Dundas West Station",
+  "live": true,
+  "legs": [
+    {
+      "line": "505",
+      "vehicle": "TRAM",
+      "headsign": "West - 505 Dundas towards Dundas West Station",
+      "from": "Dundas St West at Bathurst St",
+      "to": "Dundas West Station",
+      "departISO": "2026-11-27T22:05:00.000Z",
+      "arriveISO": "2026-11-27T22:19:00.000Z",
+      "live": true
+    }
+  ],
+  "routes": [
+    { "route": "505 → 2", "etaISO": "2026-11-27T22:31:00.000Z", "stage": "riding", "status": "On the 505 to Dundas West Station" }
+  ],
+  "offRoute": false,
+  "summary": "On the 505 to Dundas West Station. Arriving about 5:31 PM.",
+  "announcement": "On the 505 to Dundas West Station. Arriving about 5:31 PM.",
+  "announcementId": 2
+}
+```
+
+- `etaISO` and `route` are for the likeliest route: of those that fit your last location best, the quickest. `routes` lists every route still possible, quickest first.
+- `resolved` is `true` once only one route is left.
+- `stage` is `walking`, `waiting`, `riding` or `arrived`. `status` says the same thing in words.
+- `legs` lists the rides still to come on the likeliest route, including the one you're on. A leg can include `change`, as in `/commute`.
+- `arrived` becomes `true` when a location is within 150 m of the destination.
+- `offRoute` is `true` when your last location fit none of the routes and the service couldn't re-plan yet.
+- `announcement` is a sentence worth saying out loud, and `announcementId` goes up by one each time it changes. A new one is made when the trip starts, when the route becomes known, when the ETA moves by `ANNOUNCE_SHIFT_MIN` or more, once when you're `ANNOUNCE_SOON_MIN` away, and when you arrive.
+
+#### `POST /trip/end`
+
+Ends the trip. Returns `{ "ok": true, "active": false }`.
+
 ### `GET /health`
 
 Returns `{"status":"ok"}`.
@@ -128,6 +214,8 @@ All settings come from environment variables.
 | `WALK_TIME_FACTOR`     | `1`                | Multiplies Google's walking times. `1.2` means you walk 20% slower. |
 | `MAX_FIX_ITERATIONS`   | `3`                | Repair attempts per tight route, per direction. |
 | `REQUEST_TIMEOUT_MS`   | `10000`            | Timeout for each Google API call. Network errors, 429s and 5xx responses are retried once. |
+| `ANNOUNCE_SHIFT_MIN`   | `5`                | For trips in progress: make a new announcement when the ETA moves by this much. |
+| `ANNOUNCE_SOON_MIN`    | `5`                | For trips in progress: announce once when you're this many minutes away. |
 | `TTC_LIVE`             | on                 | `0` turns off real-time re-timing and uses the schedule only. |
 | `LIVE_HORIZON_MIN`     | `30`               | Rides departing further out than this keep their scheduled times. |
 | `TTC_TRIP_UPDATES_URL` | `https://bustime.ttc.ca/gtfsrt/trips` | GTFS-RT TripUpdates feed. |
@@ -170,6 +258,112 @@ rest:
 
 Frequent polling is cheap. Requests within the 3-minute cache window don't call Google, and concurrent requests for the same trip share one lookup.
 
+### Announcing your ETA on a speaker
+
+This setup starts a trip when you leave work or tap a button, sends your phone's location with every poll, and announces updates on a speaker. Replace `device_tracker.YOUR_PHONE`, `notify.mobile_app_YOUR_PHONE`, `zone.work`, `tts.YOUR_TTS` and `media_player.YOUR_SPEAKER` with your own entities, and `YOUR_HOST` with the service's address.
+
+```yaml
+rest_command:
+  trip_start:
+    # destination is optional: without it, the trip goes to HOME_ADDRESS.
+    url: >-
+      http://YOUR_HOST:3000/trip/start?at={{ state_attr('device_tracker.YOUR_PHONE', 'latitude') }},{{ state_attr('device_tracker.YOUR_PHONE', 'longitude') }}&destination={{ destination | default('') | urlencode }}
+    method: post
+  trip_end:
+    url: http://YOUR_HOST:3000/trip/end
+    method: post
+
+rest:
+  - resource_template: >-
+      http://YOUR_HOST:3000/trip?at={{ state_attr('device_tracker.YOUR_PHONE', 'latitude') }},{{ state_attr('device_tracker.YOUR_PHONE', 'longitude') }}&accuracy={{ state_attr('device_tracker.YOUR_PHONE', 'gps_accuracy') | int(0) }}&fixAt={{ as_timestamp(states.device_tracker.YOUR_PHONE.last_updated) | int }}
+    scan_interval: 60
+    sensor:
+      - name: Trip ETA
+        unique_id: jitttc_trip_eta
+        unit_of_measurement: min
+        value_template: "{{ value_json.etaInMin if value_json.active else none }}"
+        json_attributes:
+          - active
+          - etaISO
+          - etaEarliestISO
+          - etaLatestISO
+          - route
+          - status
+          - summary
+          - announcement
+          - announcementId
+
+script:
+  start_trip:
+    alias: Start trip
+    fields:
+      destination:
+        description: Where to. Leave empty for home.
+    sequence:
+      - action: rest_command.trip_start
+        data:
+          destination: "{{ destination | default('') }}"
+
+automation:
+  - alias: Start the trip home when leaving work
+    triggers:
+      - trigger: zone
+        entity_id: device_tracker.YOUR_PHONE
+        zone: zone.work
+        event: leave
+    conditions:
+      - condition: time
+        weekday: [mon, tue, wed, thu, fri]
+    actions:
+      - action: rest_command.trip_start
+
+  - alias: End the trip on getting home
+    triggers:
+      - trigger: zone
+        entity_id: device_tracker.YOUR_PHONE
+        zone: zone.home
+        event: enter
+    actions:
+      - action: rest_command.trip_end
+
+  - alias: Announce trip updates
+    triggers:
+      - trigger: state
+        entity_id: sensor.trip_eta
+        attribute: announcementId
+    conditions:
+      # Skip the sensor's first reading after Home Assistant starts.
+      - "{{ trigger.from_state is not none and trigger.from_state.state != 'unavailable' }}"
+      - "{{ trigger.to_state.attributes.announcementId is not none }}"
+    actions:
+      - action: tts.speak
+        target:
+          entity_id: tts.YOUR_TTS
+        data:
+          media_player_entity_id: media_player.YOUR_SPEAKER
+          message: "{{ trigger.to_state.attributes.announcement }}"
+
+  # Optional. iOS sends a location only every few minutes; this asks for
+  # more while a trip is in progress, though iOS may not always comply.
+  - alias: Ask for locations during a trip
+    triggers:
+      - trigger: time_pattern
+        minutes: "/2"
+    conditions:
+      - condition: state
+        entity_id: sensor.trip_eta
+        attribute: active
+        state: true
+    actions:
+      - action: notify.mobile_app_YOUR_PHONE
+        data:
+          message: request_location_update
+```
+
+To start a trip by hand, run the `start_trip` script from a dashboard button, the iOS app's widgets, or an iOS Shortcut. Pass `destination` to go somewhere other than home.
+
+The speaker announces "Arrived." when you're within 150 m of the destination. On trips home, entering the Home zone may end the trip first, in which case it says nothing.
+
 ## Development
 
 ```sh
@@ -182,11 +376,13 @@ npm run check:live   # checks live matching against the TTC's real data (downloa
 | File | Purpose |
 |------|---------|
 | [src/index.js](src/index.js) | Entry point: starts the server, warms the live source and handles SIGTERM. |
-| [src/server.js](src/server.js) | HTTP routing, plan caching, request coalescing and the `leaveInMin` countdown. |
+| [src/server.js](src/server.js) | HTTP routing, plan caching, request coalescing, the `leaveInMin` countdown, and the `/trip` endpoints. |
 | [src/commute.js](src/commute.js) | `planCommute` (Google lookups and transfer repair) and `chooseCommute` (live re-timing and picking a route). |
+| [src/trip.js](src/trip.js) | Trips in progress: following several possible routes, placing each location on them, and the live ETA and announcements. |
+| [src/geo.js](src/geo.js) | Distances, Google's encoded polylines, and placing a point on a path. |
 | [src/route-analysis.js](src/route-analysis.js) | Pure functions over Routes API steps: transfer gaps, summaries, splicing, live re-timing and deduplication. |
 | [src/google.js](src/google.js) | Routes API client with a timeout and a single retry. |
-| [src/live.js](src/live.js) | Fetches and refreshes the TTC feeds and matches Google rides to tracked vehicles. |
+| [src/live.js](src/live.js) | Fetches and refreshes the TTC feeds, matches Google rides to tracked vehicles, and follows a vehicle you're on. |
 | [src/gtfs-rt.js](src/gtfs-rt.js) | Minimal GTFS-Realtime TripUpdates protobuf decoder. |
 | [src/gtfs-static.js](src/gtfs-static.js) | Minimal zip and CSV reader for `routes.txt` and `stops.txt`, and a streaming reader for `stop_times.txt`. |
 | [scripts/check-live.js](scripts/check-live.js) | `npm run check:live`: live matching against real TTC data. |

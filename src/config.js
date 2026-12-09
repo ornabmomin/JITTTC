@@ -26,6 +26,11 @@ export const TTC_TRIP_UPDATES_URL =
 // republishing it under a new URL.
 export const TTC_GTFS_URL = process.env.TTC_GTFS_URL || "";
 
+// Trips in progress (/trip): announce when the ETA moves by this much, and
+// once when this close.
+export const ANNOUNCE_SHIFT_MIN = num("ANNOUNCE_SHIFT_MIN", 5);
+export const ANNOUNCE_SOON_MIN = num("ANNOUNCE_SOON_MIN", 5);
+
 // "43.64,-79.41" -> lat/lng waypoint; anything else -> address waypoint
 export const parseWaypoint = (input) => {
   const s = typeof input === "string" ? input.trim() : "";
@@ -36,9 +41,14 @@ export const parseWaypoint = (input) => {
     : { address: s };
 };
 
-export const resolveConfig = ({ origin, destination } = {}) => {
+export const requireApiKey = () => {
   const apiKey = process.env.GOOGLE_API_KEY;
   if (!apiKey) throw new Error("GOOGLE_API_KEY is not set");
+  return apiKey;
+};
+
+export const resolveConfig = ({ origin, destination } = {}) => {
+  const apiKey = requireApiKey();
   // Request values win; HOME_ADDRESS / WORK_ADDRESS env vars are optional defaults.
   const home = parseWaypoint(origin) || parseWaypoint(process.env.HOME_ADDRESS);
   const work =
@@ -49,4 +59,19 @@ export const resolveConfig = ({ origin, destination } = {}) => {
     );
   }
   return { apiKey, home, work };
+};
+
+// For /trip/start: from `at` (where you are) to `destination`, which
+// defaults to HOME_ADDRESS.
+export const resolveTripConfig = ({ at, destination } = {}) => {
+  requireApiKey();
+  // Home Assistant fills in "None" or "unknown" when it has no location.
+  const origin = /\b(none|unknown|unavailable)\b/i.test(at ?? "") ? null : parseWaypoint(at);
+  if (!origin) throw new Error("missing ?at= (where you are: lat,lng or an address)");
+  const dest =
+    parseWaypoint(destination) || parseWaypoint(process.env.HOME_ADDRESS);
+  if (!dest) {
+    throw new Error("destination is required (?destination=, or the HOME_ADDRESS env var)");
+  }
+  return { origin, destination: dest };
 };

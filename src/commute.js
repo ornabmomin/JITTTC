@@ -20,7 +20,7 @@ import {
 const MIN_MS = 60000;
 const TRANSFER_MS = MIN_TRANSFER_MIN * MIN_MS;
 
-const fmtTime = (ms) =>
+export const fmtTime = (ms) =>
   new Date(ms).toLocaleTimeString("en-US", {
     hour: "numeric",
     minute: "2-digit",

@@ -1319,3 +1319,353 @@ describe("HTTP server", () => {
     assert.equal(google.calls.length, 1);
   });
 });
+
+// =============================================================================
+// Trips in progress
+// =============================================================================
+const { decodePolyline, project } = await import("./src/geo.js");
+const { createTripTracker } = await import("./src/trip.js");
+
+const encodePolyline = (pts) => {
+  const enc = (v) => {
+    v = v < 0 ? ~(v << 1) : v << 1;
+    let s = "";
+    while (v >= 0x20) {
+      s += String.fromCharCode((0x20 | (v & 0x1f)) + 63);
+      v >>= 5;
+    }
+    return s + String.fromCharCode(v + 63);
+  };
+  let out = "";
+  let plat = 0;
+  let plng = 0;
+  for (const [lat, lng] of pts) {
+    const a = Math.round(lat * 1e5);
+    const b = Math.round(lng * 1e5);
+    out += enc(a - plat) + enc(b - plng);
+    plat = a;
+    plng = b;
+  }
+  return out;
+};
+
+describe("geo", () => {
+  it("decodes Google's encoded polylines", () => {
+    // Google's documented example.
+    assert.deepEqual(decodePolyline("_p~iF~ps|U_ulLnnqC_mqNvxq`@"), [
+      { lat: 38.5, lng: -120.2 },
+      { lat: 40.7, lng: -120.95 },
+      { lat: 43.252, lng: -126.453 },
+    ]);
+    assert.deepEqual(decodePolyline(encodePolyline([[43.65, -79.4], [43.6512, -79.38]])), [
+      { lat: 43.65, lng: -79.4 },
+      { lat: 43.6512, lng: -79.38 },
+    ]);
+  });
+
+  it("projects a point onto a path: distance from it, and how far along", () => {
+    const path = [{ lat: 43.65, lng: -79.4 }, { lat: 43.65, lng: -79.38 }, { lat: 43.67, lng: -79.38 }];
+    const p = project(path, { lat: 43.6509, lng: -79.39 }); // ~100 m north of the first half
+    assert.ok(Math.abs(p.dist - 100) < 2, `dist ${p.dist}`);
+    assert.ok(Math.abs(p.frac - 0.215) < 0.01, `frac ${p.frac}`);
+    assert.equal(project([], { lat: 0, lng: 0 }), null);
+  });
+});
+
+describe("live index: following a vehicle you're on", () => {
+  it("tags each option with its trip id", () => {
+    assert.deepEqual(liveIndex().options(RIDE, ms("08:10:00")).map((o) => o.tripId), ["t0", "t2"]);
+  });
+
+  it("estimates the arrival from the trip's own predictions and schedule", () => {
+    const idx = liveIndex([{ routeId: "L1", tripId: "SCHED", stops: [{ stopId: "N2", arr: "08:26:00" }] }]);
+    assert.deepEqual(idx.following("SCHED", RIDE), { arriveMs: ms("08:31:00") });
+    const listed = liveIndex([{ routeId: "L1", tripId: "X", stops: [{ stopId: "N2", arr: "08:26:00" }, { stopId: "N3", arr: "08:33:00" }] }]);
+    assert.deepEqual(listed.following("X", RIDE), { arriveMs: ms("08:33:00") });
+  });
+
+  it("says when the vehicle has already passed the stop, and null when it can't say", () => {
+    const idx = liveIndex([{ routeId: "L1", tripId: "SCHED", stops: [{ stopId: "N3", arr: "08:30:00" }] }]);
+    assert.deepEqual(idx.following("SCHED", { ...RIDE, to: LL(43.71001, -79.40001) }), { passed: true });
+    assert.equal(idx.following("NOPE", RIDE), null);
+  });
+});
+
+// Two ways from O to DEST. A: walk east to a bus that runs east, then north.
+// B: walk north to a streetcar that runs north, then east. Their paths are
+// ~800 m apart in the middle.
+const O = [43.65, -79.4];
+const DEST = [43.67, -79.38];
+const A1 = [43.65, -79.399];
+const A2 = [43.669, -79.38];
+const B1 = [43.651, -79.4];
+const B2 = [43.67, -79.381];
+const PW = (secs, pts) => ({ travelMode: "WALK", staticDuration: `${secs}s`, polyline: { encodedPolyline: encodePolyline(pts) } });
+const PT = (dep, arr, line, from, to, pts, type = "BUS") => ({
+  travelMode: "TRANSIT",
+  polyline: { encodedPolyline: encodePolyline(pts) },
+  transitDetails: {
+    stopDetails: {
+      departureTime: at(dep),
+      arrivalTime: at(arr),
+      departureStop: { name: from, location: { latLng: LL(...pts[0]) } },
+      arrivalStop: { name: to, location: { latLng: LL(...pts.at(-1)) } },
+    },
+    transitLine: { nameShort: line, vehicle: { type } },
+    headsign: `To ${to}`,
+  },
+});
+// Scheduled: A arrives 08:17, B 08:21.
+const TRIP_A = route(PW(60, [O, A1]), PT("08:05:00", "08:15:00", "A", "A First", "A Last", [A1, [43.65, -79.38], A2]), PW(120, [A2, DEST]));
+const TRIP_B = route(PW(60, [O, B1]), PT("08:03:00", "08:20:00", "B", "B First", "B Last", [B1, [43.67, -79.4], B2], "TRAM"), PW(60, [B2, DEST]));
+const ON_A = { lat: 43.65, lng: -79.39 }; // on bus A's path, ~800 m from B's
+const fixAt = (p, hms, accuracyM = 10) => ({ ...p, accuracyM, atMs: ms(hms) });
+// Positions along a path are estimates, so times from them are off by a little.
+const near = (isoStr, hms, label) =>
+  assert.ok(Math.abs(Date.parse(isoStr) - ms(hms)) <= 5000, `${label ?? ""} ${isoStr} vs ${hms}`);
+
+describe("trip tracker", () => {
+  let planned;
+  const tracker = (routes = [TRIP_A, TRIP_B], live = null) => {
+    planned = [];
+    return createTripTracker({
+      plan: async (origin, destination) => {
+        planned.push({ origin, destination });
+        return typeof routes === "function" ? routes(origin) : routes;
+      },
+      live,
+    });
+  };
+  const start = (t, hms = "08:00:00") =>
+    t.start({ origin: { location: { latLng: LL(...O) } }, destination: { address: "home" }, now: ms(hms) });
+  const poll = (t, hms, fix = null) => t.update({ fix, now: ms(hms) });
+
+  // A tracks two buses; B (a streetcar here) has no live data.
+  const fakeLive = () => {
+    const state = {
+      buses: [
+        { tripId: "T1", departMs: ms("08:06:00"), arriveMs: ms("08:18:00") },
+        { tripId: "T2", departMs: ms("08:16:00"), arriveMs: ms("08:28:00") },
+      ],
+      following: { T1: { arriveMs: ms("08:19:00") } },
+    };
+    const index = {
+      options: (ride, now) => (ride.line === "A" ? state.buses.filter((b) => b.departMs >= now).map((b) => ({ ...b })) : null),
+      following: (tripId) => state.following[tripId] ?? null,
+    };
+    return { state, live: { snapshot: async () => index } };
+  };
+
+  it("starts with every route Google suggests, reporting the range until it knows which", async () => {
+    const t = tracker();
+    const r = await start(t);
+    assert.equal(r.ok, true);
+    assert.equal(r.active, true);
+    assert.equal(r.resolved, false);
+    assert.deepEqual(r.routes.map((x) => [x.route, x.etaISO]), [["A", isoAt("08:17:00")], ["B", isoAt("08:21:00")]]);
+    assert.equal(r.etaISO, isoAt("08:17:00"), "the quickest is the likeliest");
+    assert.equal(r.etaEarliestISO, isoAt("08:17:00"));
+    assert.equal(r.etaLatestISO, isoAt("08:21:00"));
+    assert.equal(r.etaInMin, 17);
+    assert.equal(r.stage, "walking");
+    assert.equal(r.status, "Walking to the A at A First");
+    assert.equal(r.summary, "Arriving between 8:17 AM and 8:21 AM.");
+    assert.equal(r.announcement, "On the way. Arriving between 8:17 AM and 8:21 AM.");
+    assert.equal(r.announcementId, 1);
+    assert.deepEqual(planned, [{ origin: { location: { latLng: LL(...O) } }, destination: { address: "home" } }]);
+  });
+
+  it("drops routes a location fix is nowhere near, and works out where you are on the rest", async () => {
+    const t = tracker();
+    await start(t);
+    const r = await poll(t, "08:07:00", fixAt(ON_A, "08:07:00"));
+    assert.equal(r.resolved, true);
+    assert.equal(r.route, "A");
+    assert.equal(r.stage, "riding");
+    assert.equal(r.status, "On the A to A Last");
+    near(r.etaISO, "08:17:00");
+    assert.equal(r.lastFixISO, isoAt("08:07:00"));
+    assert.equal(r.announcement, "On the A to A Last. Arriving about 8:17 AM.");
+    assert.equal(r.announcementId, 2);
+    assert.equal((await poll(t, "08:08:00")).announcementId, 2, "nothing new to say");
+  });
+
+  it("keeps routes a vague fix can't rule out, and ignores fixes that are too vague or not new", async () => {
+    const t = tracker();
+    await start(t);
+    assert.equal((await poll(t, "08:07:00", fixAt(ON_A, "08:07:00", 900))).resolved, false); // 800 m < 200 + 900
+    assert.equal((await poll(t, "08:08:00", fixAt(ON_A, "08:08:00", 5000))).resolved, false);
+    assert.equal((await poll(t, "08:08:00", fixAt(ON_A, "08:07:00"))).resolved, false, "same fix again");
+  });
+
+  it("treats a fix at the boarding stop as waiting there", async () => {
+    const t = tracker();
+    await start(t);
+    const r = await poll(t, "08:02:00", fixAt({ lat: 43.65, lng: -79.3985 }, "08:02:00")); // 40 m past A1
+    assert.equal(r.stage, "waiting");
+    assert.equal(r.status, "Waiting for the A at A First");
+  });
+
+  it("times a ride by the tracked vehicle you'd catch, and follows it once you're aboard", async () => {
+    const { state, live } = fakeLive();
+    const t = tracker([TRIP_A, TRIP_B], live);
+    let r = await start(t);
+    // Ready at A First 08:01:30; T1 leaves 08:06, due 08:18, +2 min walk.
+    assert.equal(r.routes[0].etaISO, isoAt("08:20:00"));
+    assert.equal(r.live, true);
+    // No fix since: you're assumed to be on T1, which is now running late.
+    r = await poll(t, "08:10:00");
+    assert.equal(r.etaISO, isoAt("08:21:00"));
+    assert.equal(r.status, "On the A to A Last");
+    // A fix aboard confirms it, and T1 is what's followed from then on.
+    r = await poll(t, "08:11:00", fixAt(ON_A, "08:08:30"));
+    assert.equal(r.resolved, true);
+    state.following.T1 = { arriveMs: ms("08:20:00") };
+    r = await poll(t, "08:12:00");
+    assert.equal(r.etaISO, isoAt("08:22:00"));
+    assert.deepEqual(r.legs.map((l) => [l.line, l.departISO, l.arriveISO, l.live]), [["A", isoAt("08:06:00"), isoAt("08:20:00"), true]]);
+  });
+
+  it("assumes the next vehicle when a fix shows you still at the stop after yours left", async () => {
+    const { live } = fakeLive();
+    const t = tracker([TRIP_A], live);
+    await start(t);
+    await poll(t, "08:05:00");
+    const r = await poll(t, "08:07:00", fixAt({ lat: 43.65, lng: -79.3985 }, "08:07:00"));
+    assert.equal(r.stage, "waiting");
+    assert.equal(r.etaISO, isoAt("08:30:00")); // T2: 08:16 -> 08:28, +2 min walk
+  });
+
+  it("re-plans from where you are when a fix fits none of the routes", async () => {
+    const t = tracker((origin) => (origin.location.latLng.latitude === 43.6 ? [TRIP_B] : [TRIP_A, TRIP_B]));
+    await start(t);
+    let r = await poll(t, "08:01:00", fixAt({ lat: 43.6, lng: -79.5 }, "08:01:00"));
+    assert.equal(planned.length, 1, "too soon after the last plan");
+    assert.equal(r.offRoute, true);
+    assert.equal(r.resolved, false);
+    r = await poll(t, "08:02:00", fixAt({ lat: 43.6, lng: -79.5 }, "08:02:00"));
+    assert.equal(planned.length, 2);
+    assert.deepEqual(planned[1].origin, { location: { latLng: LL(43.6, -79.5) } });
+    assert.equal(r.offRoute, false);
+    assert.equal(r.resolved, true);
+    assert.equal(r.route, "B");
+  });
+
+  it("announces when the ETA moves, when you're nearly there, and when you've arrived", async () => {
+    const { state, live } = fakeLive();
+    const t = tracker([TRIP_A], live);
+    let r = await start(t);
+    assert.equal(r.announcement, "On the way. Walking to the A at A First. Arriving about 8:20 AM.");
+    await poll(t, "08:05:00");
+    state.following.T1 = { arriveMs: ms("08:22:00") }; // 4 min later than announced: not yet
+    assert.equal((await poll(t, "08:08:00")).announcementId, 1);
+    state.following.T1 = { arriveMs: ms("08:24:00") };
+    r = await poll(t, "08:09:00");
+    assert.equal(r.announcement, "Running late. Now arriving about 8:26 AM.");
+    r = await poll(t, "08:21:00");
+    assert.equal(r.announcement, "About 5 minutes away.");
+    r = await poll(t, "08:25:00", fixAt({ lat: 43.6695, lng: -79.3801 }, "08:25:00"));
+    assert.equal(r.arrived, true);
+    assert.equal(r.stage, "arrived");
+    assert.equal(r.etaISO, isoAt("08:25:00"));
+    assert.equal(r.announcement, "Arrived.");
+    assert.equal(r.announcementId, 4);
+  });
+
+  it("ends on request, and on its own some time after arriving", async () => {
+    const t = tracker();
+    assert.deepEqual(await poll(t, "08:00:00"), { ok: true, active: false });
+    await start(t);
+    assert.deepEqual(await t.end(), { ok: true, active: false });
+    assert.equal((await poll(t, "08:01:00")).active, false);
+
+    await start(t);
+    await poll(t, "08:20:00", fixAt({ lat: DEST[0], lng: DEST[1] }, "08:20:00"));
+    assert.equal((await poll(t, "08:35:00")).active, true);
+    assert.equal((await poll(t, "08:35:01")).active, false);
+  });
+
+  it("falls back to the schedule when live data breaks", async (tt) => {
+    tt.mock.method(console, "warn", () => {});
+    const t = tracker([TRIP_A], { snapshot: async () => ({ options: () => { throw new Error("boom"); } }) });
+    const r = await start(t);
+    assert.equal(r.etaISO, isoAt("08:17:00"));
+    assert.equal(r.live, false);
+  });
+
+  it("reports an empty plan as an error", async () => {
+    assert.deepEqual(await start(tracker([])), { ok: false, error: "no route found" });
+  });
+});
+
+describe("HTTP server: /trip", () => {
+  let server, base;
+  const request = (method, path) =>
+    new Promise((resolve, reject) =>
+      http
+        .request(base + path, { method }, (res) => {
+          let b = "";
+          res.on("data", (c) => (b += c));
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(b) }));
+        })
+        .on("error", reject)
+        .end(),
+    );
+
+  beforeEach(async () => {
+    clock = ms("08:00:00");
+    mockGoogle(() => [TRIP_A, TRIP_B]);
+    server = createServer().listen(0);
+    await once(server, "listening");
+    base = `http://localhost:${server.address().port}`;
+  });
+  afterEach(() => {
+    server.close();
+    clock = null;
+  });
+
+  it("starts a trip from ?at= to HOME_ADDRESS, leaving now, with step paths", async () => {
+    const { status, body } = await request("POST", `/trip/start?at=${O.join(",")}`);
+    assert.equal(status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(google.calls.length, 1);
+    const call = google.calls[0];
+    assert.deepEqual(call.body.origin, { location: { latLng: LL(...O) } });
+    assert.deepEqual(call.body.destination, { address: "home" });
+    assert.equal(call.body.departureTime, undefined);
+    assert.equal(call.body.arrivalTime, undefined);
+    assert.match(call.headers["X-Goog-FieldMask"], /steps\.polyline/);
+  });
+
+  it("follows the trip with GET /trip?at=&accuracy=&fixAt=, and ends it", async () => {
+    await request("POST", `/trip/start?at=${O.join(",")}&destination=${encodeURIComponent("1 Elsewhere St")}`);
+    assert.deepEqual(google.calls[0].body.destination, { address: "1 Elsewhere St" });
+    clock = ms("08:07:00");
+    let { body } = await request("GET", `/trip?at=43.65,-79.39&accuracy=15&fixAt=${ms("08:06:00") / 1000}`);
+    assert.equal(body.route, "A");
+    assert.equal(body.resolved, true);
+    assert.equal(body.lastFixISO, isoAt("08:06:00"));
+    ({ body } = await request("GET", "/trip?at=None,None")); // no location: no fix, still fine
+    assert.equal(body.ok, true);
+    assert.deepEqual((await request("POST", "/trip/end")).body, { ok: true, active: false });
+    assert.deepEqual((await request("GET", "/trip")).body, { ok: true, active: false });
+  });
+
+  it("keeps trips with different ids apart", async () => {
+    await request("POST", `/trip/start?at=${O.join(",")}&id=alex`);
+    assert.equal((await request("GET", "/trip")).body.active, false);
+    assert.equal((await request("GET", "/trip?id=alex")).body.active, true);
+  });
+
+  it("only starts and ends trips on POST, and needs ?at=", async (t) => {
+    t.mock.method(console, "error", () => {});
+    assert.equal((await request("GET", `/trip/start?at=${O.join(",")}`)).status, 405);
+    assert.equal((await request("GET", "/trip/end")).status, 405);
+    for (const qs of ["", "?at=None,None", "?at=unknown"]) {
+      const { body } = await request("POST", `/trip/start${qs}`);
+      assert.equal(body.ok, false);
+      assert.match(body.error, /at=/);
+    }
+    assert.equal(google.calls.length, 0);
+  });
+});
